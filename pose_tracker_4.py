@@ -1,1180 +1,2042 @@
 import cv2
 import mediapipe as mp
-import numpy as np
-import urllib.request
-import os
-import time
 import math
+import time
+import numpy as np
 from collections import deque
 
 
-# =========================================================
-# USER SETTINGS
-# =========================================================
+# ============================================================
+# SETTINGS
+# ============================================================
 
-# Sway-box size in pixels
-BOX_WIDTH_PIXELS = 200
-BOX_HEIGHT_PIXELS = 200
+CAMERA_INDEX = 0
 
-# Calibration duration
-CALIBRATION_DURATION_SECONDS = 10
+CAMERA_WIDTH = 640
+CAMERA_HEIGHT = 480
 
-# Activity thresholds in pixels/second
-# These may need adjustment depending on camera distance.
-STANDING_MAX_SPEED_PIXELS = 40
-RUNNING_MIN_SPEED_PIXELS = 250
+# Smaller sway box
+BOX_WIDTH_PIXELS = 100
+BOX_HEIGHT_PIXELS = 100
 
-# Sidebar width
-SIDEBAR_WIDTH = 360
+# Trial timing
+CALIBRATION_DURATION_SECONDS = 8
+COUNTDOWN_DURATION_SECONDS = 3
+RECORDING_DURATION_SECONDS = 60
 
+# Activity thresholds
+LEG_STANDING_MAX_SPEED = 65
+LEG_RUNNING_MIN_SPEED = 220
 
-# =========================================================
-# COLORS
-# =========================================================
+# Displacement legend
+LEGEND_VISIBLE_EVENTS = 4
+LEGEND_SCROLL_DELAY_SECONDS = 0.0
 
-PURPLE = (255, 0, 255)
-RED = (0, 0, 255)
-GREEN = (0, 255, 0)
-WHITE = (255, 255, 255)
-YELLOW = (0, 255, 255)
-CYAN = (255, 255, 0)
-GRAY = (80, 80, 80)
-DARK_GRAY = (35, 35, 35)
+MIN_VISIBILITY = 0.50
 
 
-# =========================================================
-# MEDIAPIPE MODEL
-# =========================================================
+# ============================================================
+# BODY LANDMARKS
+# ============================================================
 
-MODEL_URL = (
-    "https://storage.googleapis.com/mediapipe-models/"
-    "pose_landmarker/pose_landmarker_full/float16/latest/"
-    "pose_landmarker_full.task"
+# Arms, hands, and head are excluded.
+TRACKED_LANDMARKS = {
+    11, 12,        # shoulders
+    23, 24,        # hips
+    25, 26,        # knees
+    27, 28,        # ankles
+    29, 30, 31, 32 # feet
+}
+
+TRACKED_CONNECTIONS = {
+    (11, 12),
+    (11, 23),
+    (12, 24),
+    (23, 24),
+    (23, 25),
+    (24, 26),
+    (25, 27),
+    (26, 28),
+    (27, 29),
+    (28, 30),
+    (27, 31),
+    (28, 32)
+}
+
+LEG_SPEED_LANDMARKS = [25, 26, 27, 28]
+
+
+# ============================================================
+# MEDIAPIPE SETUP
+# ============================================================
+
+mp_pose = mp.solutions.pose
+
+pose = mp_pose.Pose(
+    static_image_mode=False,
+    model_complexity=1,
+    smooth_landmarks=True,
+    enable_segmentation=False,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5
 )
 
-script_folder = os.path.dirname(
-    os.path.abspath(__file__)
-)
 
-model_file = os.path.join(
-    script_folder,
-    "pose_landmarker_full.task"
-)
-
-
-# =========================================================
+# ============================================================
 # HELPER FUNCTIONS
-# =========================================================
+# ============================================================
 
-def calculate_angle(point_a, point_b, point_c):
+def get_point(landmarks, index, width, height):
+    landmark = landmarks[index]
+
+    x = int(landmark.x * width)
+    y = int(landmark.y * height)
+
+    return x, y, landmark.visibility
+
+
+def visible(landmarks, index):
+    return landmarks[index].visibility >= MIN_VISIBILITY
+
+
+def distance(point_a, point_b):
+    return math.sqrt(
+        (point_b[0] - point_a[0]) ** 2 +
+        (point_b[1] - point_a[1]) ** 2
+    )
+
+
+def midpoint(point_a, point_b):
+    return (
+        int((point_a[0] + point_b[0]) / 2),
+        int((point_a[1] + point_b[1]) / 2)
+    )
+
+
+def calculate_pelvic_tilt(left_hip, right_hip):
     """
-    Calculates the angle at point_b.
-
-    For a knee angle:
-    point_a = hip
-    point_b = knee
-    point_c = ankle
+    Level hips = 0 degrees.
     """
 
-    vector_ba = np.array([
-        point_a[0] - point_b[0],
-        point_a[1] - point_b[1]
-    ])
+    dx = right_hip[0] - left_hip[0]
+    dy = right_hip[1] - left_hip[1]
 
-    vector_bc = np.array([
-        point_c[0] - point_b[0],
-        point_c[1] - point_b[1]
-    ])
-
-    magnitude_ba = np.linalg.norm(vector_ba)
-    magnitude_bc = np.linalg.norm(vector_bc)
-
-    if magnitude_ba == 0 or magnitude_bc == 0:
+    if abs(dx) < 1e-6 and abs(dy) < 1e-6:
         return None
 
-    cosine_angle = np.dot(vector_ba, vector_bc) / (
-        magnitude_ba * magnitude_bc
-    )
+    angle = math.degrees(math.atan2(-dy, dx))
 
-    cosine_angle = np.clip(cosine_angle, -1.0, 1.0)
+    # Convert 180 degrees to 0 degrees
+    angle = ((angle + 90) % 180) - 90
 
-    return math.degrees(
-        math.acos(cosine_angle)
-    )
+    if abs(angle) < 0.5:
+        angle = 0.0
 
-
-def pixel_distance(point_a, point_b):
-    return math.dist(point_a, point_b)
+    return angle
 
 
-def classify_activity(speed_pixels_per_second):
-    """
-    Approximate activity classifier.
-    """
-
-    if speed_pixels_per_second < STANDING_MAX_SPEED_PIXELS:
+def determine_activity(leg_speed):
+    if leg_speed <= LEG_STANDING_MAX_SPEED:
         return "STANDING"
 
-    elif speed_pixels_per_second < RUNNING_MIN_SPEED_PIXELS:
+    elif leg_speed < LEG_RUNNING_MIN_SPEED:
         return "WALKING"
 
     else:
         return "RUNNING"
 
 
-def draw_text(
-    frame,
-    text,
-    location,
-    color=WHITE,
-    scale=0.6
-):
+def activity_color(activity):
+    if activity == "STANDING":
+        return (255, 150, 0)
+
+    elif activity == "WALKING":
+        return (0, 255, 0)
+
+    elif activity == "RUNNING":
+        return (0, 165, 255)
+
+    else:
+        return (150, 150, 150)
+
+
+def sidebar_text(sidebar, text, y, color=(255, 255, 255), size=0.43):
     cv2.putText(
-        frame,
+        sidebar,
         text,
-        location,
+        (15, y),
         cv2.FONT_HERSHEY_SIMPLEX,
-        scale,
+        size,
         color,
+        1,
+        cv2.LINE_AA
+    )
+
+
+# ============================================================
+# PELVIC TRACKER
+# ============================================================
+
+def draw_pelvic_tracker(canvas, center, tilt_degrees):
+    """
+    Draws a hip-like line with a center circle.
+    """
+
+    center_x, center_y = center
+
+    angle = math.radians(-tilt_degrees)
+    half_length = 65
+
+    def rotate_point(point):
+        x, y = point
+
+        rotated_x = (
+            x * math.cos(angle) -
+            y * math.sin(angle)
+        )
+
+        rotated_y = (
+            x * math.sin(angle) +
+            y * math.cos(angle)
+        )
+
+        return (
+            int(center_x + rotated_x),
+            int(center_y + rotated_y)
+        )
+
+    left_point = rotate_point((-half_length, 0))
+    right_point = rotate_point((half_length, 0))
+
+    # Hip line
+    cv2.line(
+        canvas,
+        left_point,
+        right_point,
+        (255, 100, 255),
+        7,
+        cv2.LINE_AA
+    )
+
+    # Hip endpoints
+    cv2.circle(
+        canvas,
+        left_point,
+        9,
+        (255, 180, 255),
+        -1
+    )
+
+    cv2.circle(
+        canvas,
+        right_point,
+        9,
+        (255, 180, 255),
+        -1
+    )
+
+    # Waist-center circle
+    cv2.circle(
+        canvas,
+        (center_x, center_y),
+        14,
+        (255, 0, 255),
+        -1
+    )
+
+    cv2.circle(
+        canvas,
+        (center_x, center_y),
+        14,
+        (255, 255, 255),
         2
     )
 
 
-def sidebar_text(
-    panel,
-    text,
-    y_position,
-    color=WHITE,
-    scale=0.58
-):
-    cv2.putText(
-        panel,
-        text,
-        (20, y_position),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        scale,
-        color,
-        2
-    )
+# ============================================================
+# DISPLACEMENT MARKERS
+# ============================================================
 
-
-# =========================================================
-# DOWNLOAD MEDIAPIPE MODEL
-# =========================================================
-
-if not os.path.exists(model_file):
-
-    print("Downloading pose model...")
-
-    urllib.request.urlretrieve(
-        MODEL_URL,
-        model_file
-    )
-
-    print("Download complete!")
-
-
-# =========================================================
-# SET UP MEDIAPIPE
-# =========================================================
-
-BaseOptions = mp.tasks.BaseOptions
-PoseLandmarker = mp.tasks.vision.PoseLandmarker
-PoseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
-VisionRunningMode = mp.tasks.vision.RunningMode
-
-
-pose_options = PoseLandmarkerOptions(
-    base_options=BaseOptions(
-        model_asset_path=model_file
-    ),
-    running_mode=VisionRunningMode.VIDEO,
-    num_poses=1,
-    min_pose_detection_confidence=0.5,
-    min_pose_presence_confidence=0.5,
-    min_tracking_confidence=0.5
-)
-
-
-# =========================================================
-# BODY SEGMENTS
-# =========================================================
-
-connections = [
-
-    (11, 12),        # shoulders
-
-    (11, 13),        # left upper arm
-    (13, 15),        # left forearm
-
-    (12, 14),        # right upper arm
-    (14, 16),        # right forearm
-
-    (11, 23),        # left torso
-    (12, 24),        # right torso
-
-    (23, 24),        # hips
-
-    (23, 25),        # left thigh
-    (25, 27),        # left shank
-
-    (24, 26),        # right thigh
-    (26, 28),        # right shank
-
-    (27, 29),        # left heel
-    (29, 31),        # left foot
-
-    (28, 30),        # right heel
-    (30, 32)         # right foot
+DISPLACEMENT_COLORS = [
+    (255, 0, 255),   # Magenta
+    (0, 255, 255),   # Yellow
+    (255, 150, 0),   # Blue
+    (0, 165, 255),   # Orange
+    (255, 255, 0),   # Cyan
+    (0, 255, 0)      # Green
 ]
 
 
-# =========================================================
-# START CAMERA
-# =========================================================
+def draw_displacement_events(
+    frame,
+    events,
+    box_center,
+    convert_point,
+    current_playback_time
+):
+    """
+    Displays clean markers for completed
+    out-and-return sway events.
+    """
 
-camera = cv2.VideoCapture(0)
+    if box_center is None:
+        return
 
-camera.set(
-    cv2.CAP_PROP_FRAME_WIDTH,
-    1280
-)
+    box_center_display = convert_point(
+        box_center[0],
+        box_center[1]
+    )
 
-camera.set(
-    cv2.CAP_PROP_FRAME_HEIGHT,
-    720
-)
+    for event in events:
+
+        if event["time"] > current_playback_time:
+            continue
+
+        color = DISPLACEMENT_COLORS[
+            (event["number"] - 1) %
+            len(DISPLACEMENT_COLORS)
+        ]
+
+        event_point = convert_point(
+            event["x"],
+            event["y"]
+        )
+
+        # Displacement measurement line
+        cv2.line(
+            frame,
+            box_center_display,
+            event_point,
+            color,
+            2
+        )
+
+        # Colored event marker
+        cv2.circle(
+            frame,
+            event_point,
+            12,
+            color,
+            -1
+        )
+
+        # White outline
+        cv2.circle(
+            frame,
+            event_point,
+            12,
+            (255, 255, 255),
+            2
+        )
+
+        # Event number
+        cv2.putText(
+            frame,
+            "D%d" % event["number"],
+            (event_point[0] - 10, event_point[1] + 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (0, 0, 0),
+            2,
+            cv2.LINE_AA
+        )
+
+
+def draw_displacement_legend(
+    frame,
+    events,
+    current_playback_time
+):
+    """
+    Shows four displacement events at a time.
+    The legend scrolls immediately as new events appear.
+    """
+
+    panel_left = 650
+    panel_top = 300
+    panel_right = 880
+    panel_bottom = 535
+
+    cv2.rectangle(
+        frame,
+        (panel_left, panel_top),
+        (panel_right, panel_bottom),
+        (25, 25, 25),
+        -1
+    )
+
+    cv2.rectangle(
+        frame,
+        (panel_left, panel_top),
+        (panel_right, panel_bottom),
+        (100, 100, 100),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        "SWAY EVENTS",
+        (panel_left + 35, panel_top + 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    visible_events = [
+        event
+        for event in events
+        if event["time"] <= current_playback_time
+    ]
+
+    if len(visible_events) == 0:
+
+        cv2.putText(
+            frame,
+            "No events yet",
+            (panel_left + 45, panel_top + 70),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (200, 200, 200),
+            1,
+            cv2.LINE_AA
+        )
+
+        return
+
+    maximum_start = max(
+        0,
+        len(visible_events) - LEGEND_VISIBLE_EVENTS
+    )
+
+    scroll_start = 0
+
+    for possible_start in range(
+        1,
+        maximum_start + 1
+    ):
+
+        event_that_triggers_scroll = visible_events[
+            possible_start + LEGEND_VISIBLE_EVENTS - 1
+        ]
+
+        if current_playback_time >= (
+            event_that_triggers_scroll["time"] +
+            LEGEND_SCROLL_DELAY_SECONDS
+        ):
+
+            scroll_start = possible_start
+
+    events_to_show = visible_events[
+        scroll_start:
+        scroll_start + LEGEND_VISIBLE_EVENTS
+    ]
+
+    y = panel_top + 65
+
+    for event in events_to_show:
+
+        color = DISPLACEMENT_COLORS[
+            (event["number"] - 1) %
+            len(DISPLACEMENT_COLORS)
+        ]
+
+        cv2.circle(
+            frame,
+            (panel_left + 25, y - 5),
+            9,
+            color,
+            -1
+        )
+
+        cv2.putText(
+            frame,
+            "D%d: %.1f px"
+            % (
+                event["number"],
+                event["distance"]
+            ),
+            (panel_left + 45, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+        cv2.putText(
+            frame,
+            event["activity"],
+            (panel_left + 45, y + 18),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.36,
+            activity_color(event["activity"]),
+            1,
+            cv2.LINE_AA
+        )
+
+        y += 42
+
+    if len(visible_events) > LEGEND_VISIBLE_EVENTS:
+
+        list_status = "%d-%d of %d" % (
+            scroll_start + 1,
+            min(
+                scroll_start + LEGEND_VISIBLE_EVENTS,
+                len(visible_events)
+            ),
+            len(visible_events)
+        )
+
+        cv2.putText(
+            frame,
+            list_status,
+            (panel_left + 155, panel_bottom - 10),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (180, 180, 180),
+            1,
+            cv2.LINE_AA
+        )
+
+
+# ============================================================
+# ACTIVITY TIMELINE
+# ============================================================
+
+def draw_activity_timeline(playback, history, playback_time):
+
+    if len(history) < 2:
+        return
+
+    timeline_left = 30
+    timeline_right = 530
+    timeline_y = 565
+
+    total_time = history[-1][0]
+
+    if total_time <= 0:
+        return
+
+    cv2.putText(
+        playback,
+        "Activity history",
+        (timeline_left, timeline_y - 22),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA
+    )
+
+    for i in range(1, len(history)):
+
+        previous_record = history[i - 1]
+        current_record = history[i]
+
+        previous_time = previous_record[0]
+        current_time = current_record[0]
+
+        x1 = int(
+            timeline_left +
+            (previous_time / total_time) *
+            (timeline_right - timeline_left)
+        )
+
+        x2 = int(
+            timeline_left +
+            (current_time / total_time) *
+            (timeline_right - timeline_left)
+        )
+
+        color = activity_color(
+            current_record[6]
+        )
+
+        cv2.line(
+            playback,
+            (x1, timeline_y),
+            (x2, timeline_y),
+            color,
+            12
+        )
+
+    current_x = int(
+        timeline_left +
+        (playback_time / total_time) *
+        (timeline_right - timeline_left)
+    )
+
+    cv2.line(
+        playback,
+        (current_x, timeline_y - 15),
+        (current_x, timeline_y + 15),
+        (255, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        playback,
+        "Blue = standing",
+        (550, 550),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (255, 150, 0),
+        1,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        playback,
+        "Green = walking",
+        (550, 570),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (0, 255, 0),
+        1,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        playback,
+        "Orange = running",
+        (550, 590),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (0, 165, 255),
+        1,
+        cv2.LINE_AA
+    )
+
+
+# ============================================================
+# PLAYBACK WINDOW
+# ============================================================
+
+def make_playback_frame(
+    history,
+    events,
+    box_center,
+    playback_index
+):
+    playback_width = 900
+    playback_height = 650
+
+    playback = np.zeros(
+        (playback_height, playback_width, 3),
+        dtype=np.uint8
+    )
+
+    if box_center is None:
+        return playback
+
+    # Reserve the left side for the sway box.
+    # Reserve the right side for the information panels.
+    playback_camera_right = 610
+    playback_camera_bottom = 500
+    margin = 45
+
+    available_width = (
+        playback_camera_right - 2 * margin
+    )
+
+    available_height = (
+        playback_camera_bottom - 2 * margin
+    )
+
+    scale_x = available_width / CAMERA_WIDTH
+    scale_y = available_height / CAMERA_HEIGHT
+
+    scale = min(scale_x, scale_y)
+
+    offset_x = margin
+
+    offset_y = (
+        playback_camera_bottom -
+        CAMERA_HEIGHT * scale
+    ) / 2
+
+    def convert_point(point_x, point_y):
+        return (
+            int(offset_x + point_x * scale),
+            int(offset_y + point_y * scale)
+        )
+
+    # Camera-frame border
+    cv2.rectangle(
+        playback,
+        convert_point(0, 0),
+        convert_point(CAMERA_WIDTH, CAMERA_HEIGHT),
+        (100, 100, 100),
+        2
+    )
+
+    # Sway box
+    box_left = box_center[0] - BOX_WIDTH_PIXELS / 2
+    box_right = box_center[0] + BOX_WIDTH_PIXELS / 2
+    box_top = box_center[1] - BOX_HEIGHT_PIXELS / 2
+    box_bottom = box_center[1] + BOX_HEIGHT_PIXELS / 2
+
+    cv2.rectangle(
+        playback,
+        convert_point(box_left, box_top),
+        convert_point(box_right, box_bottom),
+        (255, 255, 255),
+        3
+    )
+
+    # Box center
+    cv2.circle(
+        playback,
+        convert_point(box_center[0], box_center[1]),
+        6,
+        (255, 255, 255),
+        -1
+    )
+
+    visible_history = history[:playback_index + 1]
+
+    current_playback_time = 0
+
+    if len(visible_history) > 0:
+
+        current_record = visible_history[-1]
+
+        current_x = current_record[1]
+        current_y = current_record[2]
+        current_displacement = current_record[4]
+        current_tilt = current_record[5]
+        current_activity = current_record[6]
+        current_playback_time = current_record[0]
+
+        current_point = convert_point(
+            current_x,
+            current_y
+        )
+
+        # Purple waist dot
+        cv2.circle(
+            playback,
+            current_point,
+            10,
+            (255, 0, 255),
+            -1
+        )
+
+        cv2.circle(
+            playback,
+            current_point,
+            10,
+            (255, 255, 255),
+            2
+        )
+
+        # Displacement markers
+        draw_displacement_events(
+            playback,
+            events,
+            box_center,
+            convert_point,
+            current_playback_time
+        )
+
+        # Pelvic tracker panel
+        tracker_left = 650
+        tracker_top = 35
+        tracker_right = 880
+        tracker_bottom = 270
+
+        cv2.rectangle(
+            playback,
+            (tracker_left, tracker_top),
+            (tracker_right, tracker_bottom),
+            (25, 25, 25),
+            -1
+        )
+
+        cv2.rectangle(
+            playback,
+            (tracker_left, tracker_top),
+            (tracker_right, tracker_bottom),
+            (100, 100, 100),
+            2
+        )
+
+        cv2.putText(
+            playback,
+            "PELVIC TRACKER",
+            (tracker_left + 28, tracker_top + 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA
+        )
+
+        pelvic_center = (
+            int((tracker_left + tracker_right) / 2),
+            tracker_top + 105
+        )
+
+        draw_pelvic_tracker(
+            playback,
+            pelvic_center,
+            current_tilt
+        )
+
+        cv2.putText(
+            playback,
+            "Tilt: %.1f deg" % current_tilt,
+            (tracker_left + 48, tracker_top + 165),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+        cv2.putText(
+            playback,
+            "Activity: %s" % current_activity,
+            (tracker_left + 25, tracker_top + 195),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            activity_color(current_activity),
+            2,
+            cv2.LINE_AA
+        )
+
+        cv2.putText(
+            playback,
+            "Displacement: %.1f px"
+            % current_displacement,
+            (tracker_left + 18, tracker_top + 220),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+    # Scrolling legend
+    draw_displacement_legend(
+        playback,
+        events,
+        current_playback_time
+    )
+
+    # Activity timeline
+    draw_activity_timeline(
+        playback,
+        history,
+        current_playback_time
+    )
+
+    # Title
+    cv2.putText(
+        playback,
+        "SWAY BOX PLAYBACK",
+        (30, 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.9,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    # Timing and maximum displacement
+    if len(history) > 0:
+
+        total_time = history[-1][0]
+
+        cv2.putText(
+            playback,
+            "Playback: %.1f / %.1f sec"
+            % (current_playback_time, total_time),
+            (30, 625),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.50,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+        maximum_displacement = max(
+            record[4]
+            for record in history
+        )
+
+        cv2.putText(
+            playback,
+            "Maximum displacement: %.1f px"
+            % maximum_displacement,
+            (300, 625),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.50,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+    return playback
+
+
+def close_displacement_event(
+    events,
+    event_active,
+    event_time,
+    event_x,
+    event_y,
+    event_distance,
+    event_activity
+):
+    if event_active and event_x is not None:
+
+        events.append(
+            {
+                "number": len(events) + 1,
+                "time": event_time,
+                "x": event_x,
+                "y": event_y,
+                "distance": event_distance,
+                "activity": event_activity
+            }
+        )
+
+    return (
+        False,
+        None,
+        None,
+        None,
+        0.0,
+        ""
+    )
+
+
+# ============================================================
+# CAMERA SETUP
+# ============================================================
+
+camera = cv2.VideoCapture(CAMERA_INDEX)
 
 if not camera.isOpened():
+    print("Could not open the camera.")
+    print("Try changing CAMERA_INDEX from 0 to 1.")
+    raise SystemExit
 
-    print("Could not open the webcam.")
-    exit()
+camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
 
 
-# =========================================================
-# DISPLAY WINDOW
-# =========================================================
+# ============================================================
+# WINDOW SETUP
+# ============================================================
 
-WINDOW_NAME = "Pose and Motion Tracker"
+WINDOW_NAME = "Windows Pose and Pelvic Motion Tracker"
+PLAYBACK_WINDOW_NAME = "Sway Box Playback"
 
 cv2.namedWindow(
     WINDOW_NAME,
     cv2.WINDOW_NORMAL
 )
 
-# Start in full-screen mode
 cv2.setWindowProperty(
     WINDOW_NAME,
     cv2.WND_PROP_FULLSCREEN,
     cv2.WINDOW_FULLSCREEN
 )
 
+
+# ============================================================
+# TRIAL VARIABLES
+# ============================================================
+
+trial_state = "CALIBRATING"
+
+calibration_start = None
+calibration_samples = []
+
+box_center = None
+box_ready = False
+
+countdown_start = None
+recording_start = None
+
+# Each record contains:
+# time, waist_x, waist_y, inside_box,
+# displacement, pelvic_tilt, activity
+session_history = []
+
+# Completed out-and-return displacement events
+displacement_events = []
+
+# Current displacement event
+event_active = False
+event_time = None
+event_x = None
+event_y = None
+event_distance = 0.0
+event_activity = ""
+
+playback_active = False
+playback_index = 0
+
+previous_leg_points = {}
+previous_leg_time = None
+leg_speed_history = deque(maxlen=8)
+
+activity = "WAITING"
+pelvic_tilt_value = None
+leg_speed = 0
+sway_displacement = 0
+sway_status = "CALIBRATING"
+
 fullscreen = True
 
 
-# =========================================================
-# TRACKING VARIABLES
-# =========================================================
+# ============================================================
+# MAIN LOOP
+# ============================================================
 
-# Calibration
-calibration_start_time = None
-calibration_samples = []
-calibration_complete = False
-sway_box_center = None
+while True:
 
-# Waist and ankle movement
-previous_motion_points = {}
-previous_motion_time = None
+    success, frame = camera.read()
 
-# Motion-speed smoothing
-speed_history = deque(maxlen=12)
-smoothed_speed_pixels = 0.0
+    if not success:
+        print("Could not read from the camera.")
+        break
 
-# Activity
-activity_label = "WAITING"
+    frame = cv2.flip(frame, 1)
 
+    frame_height, frame_width = frame.shape[:2]
 
-# =========================================================
-# RUN PROGRAM
-# =========================================================
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    results = pose.process(rgb_frame)
 
-start_time = time.monotonic()
+    current_time = time.time()
 
+    pelvic_tilt_value = None
+    leg_speed = 0
+    sway_displacement = 0
 
-with PoseLandmarker.create_from_options(
-    pose_options
-) as pose_detector:
-
-    while True:
-
-        success, frame = camera.read()
-
-        if not success:
-
-            print("Could not read webcam frame.")
-            break
+    thigh_left = None
+    thigh_right = None
+    shin_left = None
+    shin_right = None
 
 
-        height, width, _ = frame.shape
+    # Finish after one minute
+    if (
+        trial_state == "RECORDING" and
+        recording_start is not None and
+        current_time - recording_start >=
+        RECORDING_DURATION_SECONDS
+    ):
 
+        trial_state = "FINISHED"
 
-        # =================================================
-        # DEFAULT SIDEBAR VALUES
-        # =================================================
-
-        left_thigh_text = "--"
-        right_thigh_text = "--"
-        left_shank_text = "--"
-        right_shank_text = "--"
-
-        left_knee_angle_text = "--"
-        right_knee_angle_text = "--"
-
-        waist_displacement_text = "--"
-        speed_text = (
-            str(round(smoothed_speed_pixels, 1))
-            + " px/s"
-        )
-
-        calibration_status = "Waiting for pose"
-        sway_status = "Not calibrated"
-        legs_status = "Not visible"
-
-
-        # =================================================
-        # POSE DETECTION
-        # =================================================
-
-        rgb_frame = cv2.cvtColor(
-            frame,
-            cv2.COLOR_BGR2RGB
-        )
-
-        mp_image = mp.Image(
-            image_format=mp.ImageFormat.SRGB,
-            data=rgb_frame
-        )
-
-        timestamp = int(
-            (time.monotonic() - start_time) * 1000
-        )
-
-        pose_result = pose_detector.detect_for_video(
-            mp_image,
-            timestamp
+        (
+            event_active,
+            event_time,
+            event_x,
+            event_y,
+            event_distance,
+            event_activity
+        ) = close_displacement_event(
+            displacement_events,
+            event_active,
+            event_time,
+            event_x,
+            event_y,
+            event_distance,
+            event_activity
         )
 
 
-        if pose_result.pose_landmarks:
+    # ========================================================
+    # POSE DETECTION
+    # ========================================================
 
-            landmarks = pose_result.pose_landmarks[0]
+    if results.pose_landmarks:
 
-            points = []
+        landmarks = results.pose_landmarks.landmark
 
 
-            # Convert normalized coordinates into pixels
-            for landmark in landmarks:
+        # ----------------------------------------------------
+        # LEG MOVEMENT SPEED
+        # ----------------------------------------------------
 
-                x = int(landmark.x * width)
-                y = int(landmark.y * height)
+        current_leg_points = {}
+        current_leg_speeds = []
 
-                visibility = landmark.visibility
+        for index in LEG_SPEED_LANDMARKS:
 
-                points.append(
-                    (x, y, visibility)
+            if visible(landmarks, index):
+
+                point_data = get_point(
+                    landmarks,
+                    index,
+                    frame_width,
+                    frame_height
                 )
 
+                current_point = (
+                    point_data[0],
+                    point_data[1]
+                )
 
-            # =================================================
-            # DRAW BODY JOINTS WITHOUT HEAD
-            # =================================================
-
-            body_joint_indices = list(range(11, 33))
-
-
-            for index in body_joint_indices:
-
-                x, y, visibility = points[index]
-
-                if visibility > 0.5:
-
-                    cv2.circle(
-                        frame,
-                        (x, y),
-                        6,
-                        RED,
-                        -1
-                    )
-
-
-            # Draw body segments
-            for joint_1, joint_2 in connections:
-
-                x1, y1, visibility_1 = points[joint_1]
-                x2, y2, visibility_2 = points[joint_2]
+                current_leg_points[index] = current_point
 
                 if (
-                    visibility_1 > 0.5
-                    and visibility_2 > 0.5
+                    index in previous_leg_points and
+                    previous_leg_time is not None
                 ):
 
-                    cv2.line(
-                        frame,
-                        (x1, y1),
-                        (x2, y2),
-                        GREEN,
-                        3
-                    )
-
-
-            # =================================================
-            # FIND WAIST CENTER
-            # =================================================
-
-            left_hip_x, left_hip_y, left_hip_visibility = (
-                points[23]
-            )
-
-            right_hip_x, right_hip_y, right_hip_visibility = (
-                points[24]
-            )
-
-
-            waist_center = None
-
-
-            if (
-                left_hip_visibility > 0.5
-                and right_hip_visibility > 0.5
-            ):
-
-                waist_x = int(
-                    (left_hip_x + right_hip_x) / 2
-                )
-
-                waist_y = int(
-                    (left_hip_y + right_hip_y) / 2
-                )
-
-                waist_center = (
-                    waist_x,
-                    waist_y
-                )
-
-
-                # Draw purple waist dot
-                cv2.circle(
-                    frame,
-                    waist_center,
-                    11,
-                    PURPLE,
-                    -1
-                )
-
-                draw_text(
-                    frame,
-                    "Waist",
-                    (waist_x + 15, waist_y),
-                    color=PURPLE
-                )
-
-
-                # =================================================
-                # CALIBRATE SWAY BOX
-                # =================================================
-
-                if not calibration_complete:
-
-                    if calibration_start_time is None:
-
-                        calibration_start_time = (
-                            time.monotonic()
-                        )
-
-                        calibration_samples = []
-
-
-                    calibration_elapsed = (
-                        time.monotonic()
-                        - calibration_start_time
-                    )
-
-                    calibration_remaining = max(
-                        0,
-                        CALIBRATION_DURATION_SECONDS
-                        - calibration_elapsed
-                    )
-
-
-                    calibration_samples.append(
-                        waist_center
-                    )
-
-
-                    if (
-                        calibration_elapsed
-                        < CALIBRATION_DURATION_SECONDS
-                    ):
-
-                        calibration_status = (
-                            "Stand still: "
-                            + str(
-                                round(
-                                    calibration_remaining,
-                                    1
-                                )
-                            )
-                            + " s"
-                        )
-
-                        activity_label = "CALIBRATING"
-
-
-                    else:
-
-                        # Average waist location during calibration
-                        average_x = int(
-                            np.mean([
-                                point[0]
-                                for point in calibration_samples
-                            ])
-                        )
-
-                        average_y = int(
-                            np.mean([
-                                point[1]
-                                for point in calibration_samples
-                            ])
-                        )
-
-                        sway_box_center = (
-                            average_x,
-                            average_y
-                        )
-
-                        calibration_complete = True
-                        calibration_status = "Complete"
-
-
-                # =================================================
-                # TRACK WAIST, KNEES, AND ANKLES
-                # =================================================
-
-                current_motion_points = {
-                    "waist": waist_center
-                }
-
-
-                if points[27][2] > 0.5:
-
-                    current_motion_points["left_ankle"] = (
-                        points[27][0],
-                        points[27][1]
-                    )
-
-
-                if points[28][2] > 0.5:
-
-                    current_motion_points["right_ankle"] = (
-                        points[28][0],
-                        points[28][1]
-                    )
-
-
-                current_time = time.monotonic()
-
-
-                if previous_motion_time is not None:
-
                     elapsed_time = (
-                        current_time
-                        - previous_motion_time
+                        current_time - previous_leg_time
                     )
-
 
                     if elapsed_time > 0:
 
-                        current_speeds = []
-
-
-                        for name, current_point in (
-                            current_motion_points.items()
-                        ):
-
-                            if name in previous_motion_points:
-
-                                distance_pixels = (
-                                    pixel_distance(
-                                        previous_motion_points[name],
-                                        current_point
-                                    )
-                                )
-
-                                speed = (
-                                    distance_pixels
-                                    / elapsed_time
-                                )
-
-                                current_speeds.append(
-                                    speed
-                                )
-
-
-                        if len(current_speeds) > 0:
-
-                            # Use the fastest visible body point.
-                            # This helps running register better
-                            # because the ankles move faster than
-                            # the waist.
-                            current_motion_speed = max(
-                                current_speeds
-                            )
-
-                            speed_history.append(
-                                current_motion_speed
-                            )
-
-                            smoothed_speed_pixels = (
-                                0.75
-                                * smoothed_speed_pixels
-                                + 0.25
-                                * np.mean(speed_history)
-                            )
-
-
-                previous_motion_points = (
-                    current_motion_points
-                )
-
-                previous_motion_time = current_time
-
-
-                # =================================================
-                # ACTIVITY LABEL
-                # =================================================
-
-                if calibration_complete:
-
-                    activity_label = classify_activity(
-                        smoothed_speed_pixels
-                    )
-
-
-                speed_text = (
-                    str(round(smoothed_speed_pixels, 1))
-                    + " px/s"
-                )
-
-
-                # =================================================
-                # DRAW SWAY BOX
-                # =================================================
-
-                if (
-                    calibration_complete
-                    and sway_box_center is not None
-                ):
-
-                    box_center_x = sway_box_center[0]
-                    box_center_y = sway_box_center[1]
-
-
-                    box_left = (
-                        box_center_x
-                        - int(BOX_WIDTH_PIXELS / 2)
-                    )
-
-                    box_right = (
-                        box_center_x
-                        + int(BOX_WIDTH_PIXELS / 2)
-                    )
-
-                    box_top = (
-                        box_center_y
-                        - int(BOX_HEIGHT_PIXELS / 2)
-                    )
-
-                    box_bottom = (
-                        box_center_y
-                        + int(BOX_HEIGHT_PIXELS / 2)
-                    )
-
-
-                    waist_inside_box = (
-                        box_left <= waist_center[0]
-                        <= box_right
-                        and
-                        box_top <= waist_center[1]
-                        <= box_bottom
-                    )
-
-
-                    if waist_inside_box:
-
-                        box_color = GREEN
-                        sway_status = "LOW SWAY"
-
-                    else:
-
-                        box_color = RED
-                        sway_status = "HIGH SWAY"
-
-
-                    cv2.rectangle(
-                        frame,
-                        (box_left, box_top),
-                        (box_right, box_bottom),
-                        box_color,
-                        3
-                    )
-
-
-                    # Draw box center
-                    cv2.circle(
-                        frame,
-                        sway_box_center,
-                        6,
-                        CYAN,
-                        -1
-                    )
-
-
-                    # Waist displacement from box center
-                    waist_displacement_pixels = (
-                        pixel_distance(
-                            waist_center,
-                            sway_box_center
-                        )
-                    )
-
-                    waist_displacement_text = (
-                        str(round(waist_displacement_pixels, 1))
-                        + " px"
-                    )
-
-
-                # =================================================
-                # CHECK LEG VISIBILITY
-                # =================================================
-
-                required_leg_joints = [
-                    23, 24, 25, 26, 27, 28
-                ]
-
-                legs_are_visible = all(
-                    points[index][2] > 0.5
-                    for index in required_leg_joints
-                )
-
-
-                if legs_are_visible:
-
-                    legs_status = "Visible"
-
-
-                    # Joint coordinates
-                    left_hip = points[23][:2]
-                    right_hip = points[24][:2]
-
-                    left_knee = points[25][:2]
-                    right_knee = points[26][:2]
-
-                    left_ankle = points[27][:2]
-                    right_ankle = points[28][:2]
-
-
-                    # Segment lengths in pixels
-                    left_thigh_pixels = pixel_distance(
-                        left_hip,
-                        left_knee
-                    )
-
-                    right_thigh_pixels = pixel_distance(
-                        right_hip,
-                        right_knee
-                    )
-
-                    left_shank_pixels = pixel_distance(
-                        left_knee,
-                        left_ankle
-                    )
-
-                    right_shank_pixels = pixel_distance(
-                        right_knee,
-                        right_ankle
-                    )
-
-
-                    left_thigh_text = (
-                        str(round(left_thigh_pixels, 1))
-                        + " px"
-                    )
-
-                    right_thigh_text = (
-                        str(round(right_thigh_pixels, 1))
-                        + " px"
-                    )
-
-                    left_shank_text = (
-                        str(round(left_shank_pixels, 1))
-                        + " px"
-                    )
-
-                    right_shank_text = (
-                        str(round(right_shank_pixels, 1))
-                        + " px"
-                    )
-
-
-                    # Knee angles
-                    left_knee_angle = calculate_angle(
-                        left_hip,
-                        left_knee,
-                        left_ankle
-                    )
-
-                    right_knee_angle = calculate_angle(
-                        right_hip,
-                        right_knee,
-                        right_ankle
-                    )
-
-
-                    if left_knee_angle is not None:
-
-                        left_knee_angle_text = (
-                            str(round(left_knee_angle, 1))
-                            + " deg"
+                        movement = distance(
+                            previous_leg_points[index],
+                            current_point
                         )
 
+                        point_speed = movement / elapsed_time
+                        current_leg_speeds.append(point_speed)
 
-                    if right_knee_angle is not None:
+        if len(current_leg_speeds) > 0:
 
-                        right_knee_angle_text = (
-                            str(round(right_knee_angle, 1))
-                            + " deg"
-                        )
+            leg_speed = sum(
+                current_leg_speeds
+            ) / len(current_leg_speeds)
 
+            leg_speed_history.append(leg_speed)
+
+        previous_leg_points = current_leg_points
+        previous_leg_time = current_time
+
+        if len(leg_speed_history) > 0:
+
+            average_leg_speed = sum(
+                leg_speed_history
+            ) / len(leg_speed_history)
+
+            activity = determine_activity(
+                average_leg_speed
+            )
 
         else:
-
-            activity_label = "NO PERSON DETECTED"
-            calibration_status = "No pose detected"
+            activity = "DETECTING LEGS"
 
 
-        # =================================================
-        # CAMERA VIEW TEXT
-        # =================================================
+        # ----------------------------------------------------
+        # DRAW TORSO, HIPS, LEGS, AND FEET
+        # ----------------------------------------------------
 
-        draw_text(
-            frame,
-            "Q: quit | R: recalibrate | F: fullscreen",
-            (20, 40),
-            scale=0.65
-        )
+        for connection in TRACKED_CONNECTIONS:
 
-        draw_text(
-            frame,
-            "Red dots = joints | Green lines = limbs",
-            (20, 75),
-            scale=0.6
-        )
+            start_index, end_index = connection
 
-        draw_text(
-            frame,
-            "Purple dot = waist | Box = sway region",
-            (20, 105),
-            scale=0.6
-        )
+            if not visible(landmarks, start_index):
+                continue
 
+            if not visible(landmarks, end_index):
+                continue
 
-        # =================================================
-        # CREATE SIDEBAR
-        # =================================================
+            start = get_point(
+                landmarks,
+                start_index,
+                frame_width,
+                frame_height
+            )
 
-        sidebar = np.zeros(
-            (height, SIDEBAR_WIDTH, 3),
-            dtype=np.uint8
-        )
+            end = get_point(
+                landmarks,
+                end_index,
+                frame_width,
+                frame_height
+            )
 
-        sidebar[:] = DARK_GRAY
+            cv2.line(
+                frame,
+                (start[0], start[1]),
+                (end[0], end[1]),
+                (0, 255, 0),
+                3
+            )
 
+        for index in TRACKED_LANDMARKS:
 
-        sidebar_text(
-            sidebar,
-            "POSE MEASUREMENTS",
-            35,
-            color=CYAN,
-            scale=0.75
-        )
+            if not visible(landmarks, index):
+                continue
 
-        cv2.line(
-            sidebar,
-            (20, 50),
-            (SIDEBAR_WIDTH - 20, 50),
-            GRAY,
-            2
-        )
+            point = get_point(
+                landmarks,
+                index,
+                frame_width,
+                frame_height
+            )
 
-
-        # Activity
-        sidebar_text(
-            sidebar,
-            "ACTIVITY",
-            85,
-            color=YELLOW,
-            scale=0.62
-        )
-
-        activity_color = (
-            GREEN
-            if activity_label == "STANDING"
-            else YELLOW
-            if activity_label == "WALKING"
-            else RED
-            if activity_label == "RUNNING"
-            else WHITE
-        )
-
-        sidebar_text(
-            sidebar,
-            activity_label,
-            115,
-            color=activity_color,
-            scale=0.78
-        )
-
-        sidebar_text(
-            sidebar,
-            "Speed: " + speed_text,
-            145
-        )
-
-
-        # Calibration
-        sidebar_text(
-            sidebar,
-            "CALIBRATION",
-            190,
-            color=YELLOW,
-            scale=0.62
-        )
-
-        sidebar_text(
-            sidebar,
-            calibration_status,
-            220
-        )
-
-
-        # Sway information
-        sidebar_text(
-            sidebar,
-            "SWAY",
-            265,
-            color=YELLOW,
-            scale=0.62
-        )
-
-        sway_color = (
-            GREEN
-            if sway_status == "LOW SWAY"
-            else RED
-            if sway_status == "HIGH SWAY"
-            else YELLOW
-        )
-
-        sidebar_text(
-            sidebar,
-            sway_status,
-            295,
-            color=sway_color,
-            scale=0.72
-        )
-
-        sidebar_text(
-            sidebar,
-            "From box center: "
-            + waist_displacement_text,
-            325
-        )
-
-
-        # Box dimensions
-        sidebar_text(
-            sidebar,
-            "SWAY BOX SIZE",
-            370,
-            color=YELLOW,
-            scale=0.62
-        )
-
-        sidebar_text(
-            sidebar,
-            "Width: "
-            + str(BOX_WIDTH_PIXELS)
-            + " px",
-            400
-        )
-
-        sidebar_text(
-            sidebar,
-            "Height: "
-            + str(BOX_HEIGHT_PIXELS)
-            + " px",
-            430
-        )
-
-
-        # Segment lengths
-        sidebar_text(
-            sidebar,
-            "SEGMENT LENGTHS",
-            475,
-            color=YELLOW,
-            scale=0.62
-        )
-
-        sidebar_text(
-            sidebar,
-            "Left thigh: " + left_thigh_text,
-            505
-        )
-
-        sidebar_text(
-            sidebar,
-            "Right thigh: " + right_thigh_text,
-            535
-        )
-
-        sidebar_text(
-            sidebar,
-            "Left shank: " + left_shank_text,
-            565
-        )
-
-        sidebar_text(
-            sidebar,
-            "Right shank: " + right_shank_text,
-            595
-        )
-
-
-        # Angles
-        sidebar_text(
-            sidebar,
-            "KNEE ANGLES",
-            640,
-            color=YELLOW,
-            scale=0.62
-        )
-
-        sidebar_text(
-            sidebar,
-            "Left: " + left_knee_angle_text,
-            670
-        )
-
-        sidebar_text(
-            sidebar,
-            "Right: " + right_knee_angle_text,
-            700
-        )
-
-
-        sidebar_text(
-            sidebar,
-            "Legs: " + legs_status,
-            745,
-            color=GREEN if legs_status == "Visible" else RED,
-            scale=0.6
-        )
-
-        sidebar_text(
-            sidebar,
-            "Lengths/displacement are pixels",
-            775,
-            color=CYAN,
-            scale=0.55
-        )
-
-
-        # Combine camera view and sidebar
-        combined_view = np.hstack(
-            (frame, sidebar)
-        )
-
-
-        cv2.imshow(
-            WINDOW_NAME,
-            combined_view
-        )
-
-
-        # =================================================
-        # KEYBOARD CONTROLS
-        # =================================================
-
-        key = cv2.waitKey(1) & 0xFF
-
-
-        if key == ord("q"):
-
-            break
-
-
-        elif key == ord("r"):
-
-            # Reset calibration
-            calibration_start_time = None
-            calibration_samples = []
-            calibration_complete = False
-            sway_box_center = None
-
-            # Reset movement tracking
-            previous_motion_points = {}
-            previous_motion_time = None
-            speed_history.clear()
-            smoothed_speed_pixels = 0.0
-
-            activity_label = "WAITING"
-
-            print(
-                "Calibration reset. "
-                "Stand still for 10 seconds."
+            cv2.circle(
+                frame,
+                (point[0], point[1]),
+                5,
+                (0, 255, 0),
+                -1
             )
 
 
-        elif key == ord("f"):
+        # ----------------------------------------------------
+        # WAIST AND PELVIC TRACKING
+        # ----------------------------------------------------
 
-            fullscreen = not fullscreen
+        hips_visible = (
+            visible(landmarks, 23) and
+            visible(landmarks, 24)
+        )
 
-            if fullscreen:
+        if hips_visible:
 
-                cv2.setWindowProperty(
-                    WINDOW_NAME,
-                    cv2.WND_PROP_FULLSCREEN,
-                    cv2.WINDOW_FULLSCREEN
+            left_hip_data = get_point(
+                landmarks,
+                23,
+                frame_width,
+                frame_height
+            )
+
+            right_hip_data = get_point(
+                landmarks,
+                24,
+                frame_width,
+                frame_height
+            )
+
+            left_hip = (
+                left_hip_data[0],
+                left_hip_data[1]
+            )
+
+            right_hip = (
+                right_hip_data[0],
+                right_hip_data[1]
+            )
+
+            waist = midpoint(
+                left_hip,
+                right_hip
+            )
+
+            pelvic_tilt_value = calculate_pelvic_tilt(
+                left_hip,
+                right_hip
+            )
+
+            # Purple waist dot
+            cv2.circle(
+                frame,
+                waist,
+                10,
+                (255, 0, 255),
+                -1
+            )
+
+            # Cyan hip line
+            cv2.line(
+                frame,
+                left_hip,
+                right_hip,
+                (255, 255, 0),
+                3
+            )
+
+
+            # ------------------------------------------------
+            # CALIBRATION
+            # ------------------------------------------------
+
+            if trial_state == "CALIBRATING":
+
+                if calibration_start is None:
+                    calibration_start = current_time
+
+                calibration_elapsed = (
+                    current_time - calibration_start
                 )
+
+                calibration_samples.append(waist)
+
+                if calibration_elapsed >= CALIBRATION_DURATION_SECONDS:
+
+                    average_x = sum(
+                        point[0]
+                        for point in calibration_samples
+                    ) / len(calibration_samples)
+
+                    average_y = sum(
+                        point[1]
+                        for point in calibration_samples
+                    ) / len(calibration_samples)
+
+                    box_center = (
+                        int(average_x),
+                        int(average_y)
+                    )
+
+                    box_ready = True
+                    trial_state = "COUNTDOWN"
+                    countdown_start = current_time
+
+
+            # ------------------------------------------------
+            # COUNTDOWN
+            # ------------------------------------------------
+
+            if trial_state == "COUNTDOWN":
+
+                countdown_elapsed = (
+                    current_time - countdown_start
+                )
+
+                if countdown_elapsed >= COUNTDOWN_DURATION_SECONDS:
+
+                    trial_state = "RECORDING"
+                    recording_start = current_time
+
+                    session_history = []
+                    displacement_events = []
+
+                    event_active = False
+                    event_time = None
+                    event_x = None
+                    event_y = None
+                    event_distance = 0.0
+                    event_activity = ""
+
+
+            # ------------------------------------------------
+            # SWAY BOX AND RECORDING
+            # ------------------------------------------------
+
+            if box_ready and box_center is not None:
+
+                box_left = int(
+                    box_center[0] - BOX_WIDTH_PIXELS / 2
+                )
+
+                box_right = int(
+                    box_center[0] + BOX_WIDTH_PIXELS / 2
+                )
+
+                box_top = int(
+                    box_center[1] - BOX_HEIGHT_PIXELS / 2
+                )
+
+                box_bottom = int(
+                    box_center[1] + BOX_HEIGHT_PIXELS / 2
+                )
+
+                inside_box = (
+                    box_left <= waist[0] <= box_right and
+                    box_top <= waist[1] <= box_bottom
+                )
+
+                sway_displacement = distance(
+                    waist,
+                    box_center
+                )
+
+                if inside_box:
+
+                    sway_status = "LOW SWAY"
+                    box_color = (0, 255, 0)
+
+                else:
+
+                    sway_status = "HIGH SWAY"
+                    box_color = (0, 0, 255)
+
+
+                # Record the trial
+                if trial_state == "RECORDING":
+
+                    recording_elapsed = (
+                        current_time - recording_start
+                    )
+
+                    tilt_for_history = (
+                        pelvic_tilt_value
+                        if pelvic_tilt_value is not None
+                        else 0.0
+                    )
+
+                    session_history.append(
+                        (
+                            recording_elapsed,
+                            waist[0],
+                            waist[1],
+                            inside_box,
+                            sway_displacement,
+                            tilt_for_history,
+                            activity
+                        )
+                    )
+
+
+                    # Start displacement event
+                    if not inside_box and not event_active:
+
+                        event_active = True
+                        event_time = recording_elapsed
+                        event_x = waist[0]
+                        event_y = waist[1]
+                        event_distance = sway_displacement
+                        event_activity = activity
+
+
+                    # Track maximum displacement
+                    elif not inside_box and event_active:
+
+                        if sway_displacement > event_distance:
+
+                            event_time = recording_elapsed
+                            event_x = waist[0]
+                            event_y = waist[1]
+                            event_distance = sway_displacement
+                            event_activity = activity
+
+
+                    # Finish displacement event once back inside
+                    elif inside_box and event_active:
+
+                        (
+                            event_active,
+                            event_time,
+                            event_x,
+                            event_y,
+                            event_distance,
+                            event_activity
+                        ) = close_displacement_event(
+                            displacement_events,
+                            event_active,
+                            event_time,
+                            event_x,
+                            event_y,
+                            event_distance,
+                            event_activity
+                        )
+
+
+                # Draw live sway box
+                cv2.rectangle(
+                    frame,
+                    (box_left, box_top),
+                    (box_right, box_bottom),
+                    box_color,
+                    3
+                )
+
+                # Box center
+                cv2.circle(
+                    frame,
+                    box_center,
+                    6,
+                    (255, 255, 255),
+                    -1
+                )
+
+                # Purple waist dot
+                cv2.circle(
+                    frame,
+                    waist,
+                    10,
+                    (255, 0, 255),
+                    -1
+                )
+
+        else:
+
+            sway_status = "WAIST NOT VISIBLE"
+
+
+    else:
+
+        activity = "NO PERSON DETECTED"
+        sway_status = "NO POSE"
+
+        previous_leg_points = {}
+        previous_leg_time = None
+        leg_speed_history.clear()
+
+
+    # ========================================================
+    # LEG SEGMENT LENGTHS
+    # ========================================================
+
+    if results.pose_landmarks:
+
+        landmarks = results.pose_landmarks.landmark
+
+        required_points = [23, 24, 25, 26, 27, 28]
+
+        if all(
+            visible(landmarks, index)
+            for index in required_points
+        ):
+
+            left_hip = get_point(
+                landmarks,
+                23,
+                frame_width,
+                frame_height
+            )
+
+            right_hip = get_point(
+                landmarks,
+                24,
+                frame_width,
+                frame_height
+            )
+
+            left_knee = get_point(
+                landmarks,
+                25,
+                frame_width,
+                frame_height
+            )
+
+            right_knee = get_point(
+                landmarks,
+                26,
+                frame_width,
+                frame_height
+            )
+
+            left_ankle = get_point(
+                landmarks,
+                27,
+                frame_width,
+                frame_height
+            )
+
+            right_ankle = get_point(
+                landmarks,
+                28,
+                frame_width,
+                frame_height
+            )
+
+            thigh_left = distance(
+                left_hip,
+                left_knee
+            )
+
+            thigh_right = distance(
+                right_hip,
+                right_knee
+            )
+
+            shin_left = distance(
+                left_knee,
+                left_ankle
+            )
+
+            shin_right = distance(
+                right_knee,
+                right_ankle
+            )
+
+
+    # ========================================================
+    # TRIAL MESSAGE
+    # ========================================================
+
+    trial_message = ""
+
+    if trial_state == "CALIBRATING":
+
+        if calibration_start is None:
+
+            trial_message = "Stand still to calibrate"
+
+        else:
+
+            calibration_elapsed = (
+                current_time - calibration_start
+            )
+
+            remaining = max(
+                0,
+                CALIBRATION_DURATION_SECONDS -
+                calibration_elapsed
+            )
+
+            trial_message = (
+                "Calibrating: %.1f sec"
+                % remaining
+            )
+
+
+    elif trial_state == "COUNTDOWN":
+
+        countdown_elapsed = (
+            current_time - countdown_start
+        )
+
+        countdown_number = max(
+            1,
+            math.ceil(
+                COUNTDOWN_DURATION_SECONDS -
+                countdown_elapsed
+            )
+        )
+
+        trial_message = (
+            "STARTING: %d"
+            % countdown_number
+        )
+
+        cv2.putText(
+            frame,
+            str(countdown_number),
+            (frame_width // 2 - 35, frame_height // 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            3,
+            (0, 255, 255),
+            5,
+            cv2.LINE_AA
+        )
+
+
+    elif trial_state == "RECORDING":
+
+        recording_elapsed = (
+            current_time - recording_start
+        )
+
+        remaining = max(
+            0,
+            RECORDING_DURATION_SECONDS -
+            recording_elapsed
+        )
+
+        minutes = int(remaining // 60)
+        seconds = int(remaining % 60)
+
+        trial_message = (
+            "RECORDING: %02d:%02d"
+            % (minutes, seconds)
+        )
+
+        cv2.putText(
+            frame,
+            "GO",
+            (frame_width // 2 - 35, 55),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.2,
+            (0, 255, 0),
+            3,
+            cv2.LINE_AA
+        )
+
+
+    elif trial_state == "FINISHED":
+
+        trial_message = "FINISHED"
+
+        cv2.putText(
+            frame,
+            "FINISHED",
+            (frame_width // 2 - 90, 55),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.1,
+            (0, 255, 255),
+            3,
+            cv2.LINE_AA
+        )
+
+
+    # ========================================================
+    # SIDEBAR
+    # ========================================================
+
+    sidebar_width = 380
+
+    sidebar = np.zeros(
+        (frame_height, sidebar_width, 3),
+        dtype=np.uint8
+    )
+
+    y = 24
+
+    sidebar_text(
+        sidebar,
+        "POSE TRACKER",
+        y,
+        (0, 255, 255),
+        0.62
+    )
+
+    y += 27
+
+    sidebar_text(
+        sidebar,
+        "Trial: " + trial_state,
+        y
+    )
+
+    y += 21
+
+    sidebar_text(
+        sidebar,
+        "Activity: " + activity,
+        y
+    )
+
+    y += 21
+
+    sidebar_text(
+        sidebar,
+        "Leg speed: %.1f px/s" % leg_speed,
+        y
+    )
+
+    y += 29
+
+    sidebar_text(
+        sidebar,
+        "PELVIC MEASUREMENT",
+        y,
+        (0, 255, 255),
+        0.45
+    )
+
+    y += 21
+
+    if pelvic_tilt_value is not None:
+
+        sidebar_text(
+            sidebar,
+            "Pelvic tilt: %.1f deg"
+            % pelvic_tilt_value,
+            y
+        )
+
+    else:
+
+        sidebar_text(
+            sidebar,
+            "Pelvic tilt: unavailable",
+            y
+        )
+
+    y += 29
+
+    sidebar_text(
+        sidebar,
+        "SWAY MEASUREMENT",
+        y,
+        (0, 255, 255),
+        0.45
+    )
+
+    y += 21
+
+    sidebar_text(
+        sidebar,
+        "Status: " + sway_status,
+        y
+    )
+
+    y += 21
+
+    sidebar_text(
+        sidebar,
+        "Center distance: %.1f px"
+        % sway_displacement,
+        y
+    )
+
+    y += 21
+
+    sidebar_text(
+        sidebar,
+        "Box: %d x %d px"
+        % (
+            BOX_WIDTH_PIXELS,
+            BOX_HEIGHT_PIXELS
+        ),
+        y
+    )
+
+    y += 29
+
+    sidebar_text(
+        sidebar,
+        "LEG SEGMENTS",
+        y,
+        (0, 255, 255),
+        0.45
+    )
+
+    y += 21
+
+    if thigh_left is not None:
+
+        sidebar_text(
+            sidebar,
+            "Thigh L/R: %.1f / %.1f px"
+            % (
+                thigh_left,
+                thigh_right
+            ),
+            y,
+            size=0.40
+        )
+
+        y += 20
+
+        sidebar_text(
+            sidebar,
+            "Shin L/R: %.1f / %.1f px"
+            % (
+                shin_left,
+                shin_right
+            ),
+            y,
+            size=0.40
+        )
+
+    else:
+
+        sidebar_text(
+            sidebar,
+            "Leg measurements unavailable",
+            y,
+            size=0.40
+        )
+
+    y += 29
+
+    sidebar_text(
+        sidebar,
+        trial_message,
+        y,
+        (0, 165, 255),
+        0.42
+    )
+
+    y += 29
+
+    sidebar_text(
+        sidebar,
+        "CONTROLS",
+        y,
+        (0, 255, 255),
+        0.45
+    )
+
+    y += 20
+
+    sidebar_text(
+        sidebar,
+        "R = new trial",
+        y,
+        size=0.40
+    )
+
+    y += 19
+
+    sidebar_text(
+        sidebar,
+        "S = playback history",
+        y,
+        size=0.40
+    )
+
+    y += 19
+
+    sidebar_text(
+        sidebar,
+        "F = fullscreen",
+        y,
+        size=0.40
+    )
+
+    y += 19
+
+    sidebar_text(
+        sidebar,
+        "Q = quit",
+        y,
+        size=0.40
+    )
+
+
+    # ========================================================
+    # LIVE DISPLAY
+    # ========================================================
+
+    combined_display = np.hstack(
+        (frame, sidebar)
+    )
+
+    cv2.imshow(
+        WINDOW_NAME,
+        combined_display
+    )
+
+
+    # ========================================================
+    # PLAYBACK DISPLAY
+    # ========================================================
+
+    if playback_active and len(session_history) > 0:
+
+        playback_frame = make_playback_frame(
+            session_history,
+            displacement_events,
+            box_center,
+            playback_index
+        )
+
+        cv2.imshow(
+            PLAYBACK_WINDOW_NAME,
+            playback_frame
+        )
+
+        if playback_index < len(session_history) - 1:
+            playback_index += 1
+
+    elif not playback_active:
+
+        try:
+            cv2.destroyWindow(
+                PLAYBACK_WINDOW_NAME
+            )
+        except cv2.error:
+            pass
+
+
+    # ========================================================
+    # KEYBOARD CONTROLS
+    # ========================================================
+
+    key = cv2.waitKey(1) & 0xFF
+
+
+    # Quit
+    if key == ord("q"):
+        break
+
+
+    # New trial
+    elif key == ord("r"):
+
+        trial_state = "CALIBRATING"
+
+        calibration_start = None
+        calibration_samples = []
+
+        box_center = None
+        box_ready = False
+
+        countdown_start = None
+        recording_start = None
+
+        session_history = []
+        displacement_events = []
+
+        event_active = False
+        event_time = None
+        event_x = None
+        event_y = None
+        event_distance = 0.0
+        event_activity = ""
+
+        playback_active = False
+        playback_index = 0
+
+        previous_leg_points = {}
+        previous_leg_time = None
+
+        leg_speed_history.clear()
+
+        try:
+            cv2.destroyWindow(
+                PLAYBACK_WINDOW_NAME
+            )
+        except cv2.error:
+            pass
+
+
+    # Playback history
+    elif key == ord("s"):
+
+        if (
+            trial_state == "FINISHED" and
+            len(session_history) > 0
+        ):
+
+            playback_active = not playback_active
+
+            if playback_active:
+
+                playback_index = 0
 
             else:
 
-                cv2.setWindowProperty(
-                    WINDOW_NAME,
-                    cv2.WND_PROP_FULLSCREEN,
-                    cv2.WINDOW_NORMAL
-                )
-
-                cv2.resizeWindow(
-                    WINDOW_NAME,
-                    1600,
-                    850
-                )
+                try:
+                    cv2.destroyWindow(
+                        PLAYBACK_WINDOW_NAME
+                    )
+                except cv2.error:
+                    pass
 
 
-# =================================================
-# CLOSE PROGRAM
-# =================================================
+    # Fullscreen
+    elif key == ord("f"):
+
+        if fullscreen:
+
+            cv2.setWindowProperty(
+                WINDOW_NAME,
+                cv2.WND_PROP_FULLSCREEN,
+                cv2.WINDOW_NORMAL
+            )
+
+            fullscreen = False
+
+        else:
+
+            cv2.setWindowProperty(
+                WINDOW_NAME,
+                cv2.WND_PROP_FULLSCREEN,
+                cv2.WINDOW_FULLSCREEN
+            )
+
+            fullscreen = True
+
+
+    # Escape closes playback
+    elif key == 27:
+
+        playback_active = False
+
+        try:
+            cv2.destroyWindow(
+                PLAYBACK_WINDOW_NAME
+            )
+        except cv2.error:
+            pass
+
+
+# ============================================================
+# CLEANUP
+# ============================================================
 
 camera.release()
+pose.close()
 cv2.destroyAllWindows()
