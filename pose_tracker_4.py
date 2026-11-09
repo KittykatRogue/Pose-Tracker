@@ -3,7 +3,17 @@ import mediapipe as mp
 import math
 import time
 import numpy as np
+import csv
+import os
+import re
 from collections import deque
+
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
 
 
 # ============================================================
@@ -15,18 +25,36 @@ CAMERA_INDEX = 0
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
-# Smaller sway box
+# Sway box physical size as a percentage of participant height
+BOX_WIDTH_PERCENT_OF_HEIGHT = 0.05
+BOX_HEIGHT_PERCENT_OF_HEIGHT = 0.18
+
+# These are calculated after the participant enters their height.
+BOX_WIDTH_METERS = 0.0
+BOX_HEIGHT_METERS = 0.0
+
+# Pixel equivalents are calculated after height calibration.
 BOX_WIDTH_PIXELS = 100
 BOX_HEIGHT_PIXELS = 100
 
+# Save one movement sample every 0.1 seconds.
+DATA_RECORD_INTERVAL_SECONDS = 0.1
+
 # Trial timing
-CALIBRATION_DURATION_SECONDS = 8
+# The first 5 seconds are ignored, followed by 10 seconds
+# of actual calibration measurements.
+CALIBRATION_SETTLING_SECONDS = 5
+CALIBRATION_MEASUREMENT_SECONDS = 10
+CALIBRATION_DURATION_SECONDS = (
+    CALIBRATION_SETTLING_SECONDS +
+    CALIBRATION_MEASUREMENT_SECONDS
+)
 COUNTDOWN_DURATION_SECONDS = 3
 RECORDING_DURATION_SECONDS = 60
 
-# Activity thresholds
-LEG_STANDING_MAX_SPEED = 65
-LEG_RUNNING_MIN_SPEED = 220
+# Activity thresholds based on leg speed in meters per second
+LEG_STANDING_MAX_SPEED_MPS = 0.20
+LEG_RUNNING_MIN_SPEED_MPS = 0.80
 
 # Displacement legend
 LEGEND_VISIBLE_EVENTS = 4
@@ -135,11 +163,11 @@ def calculate_pelvic_tilt(left_hip, right_hip):
     return angle
 
 
-def determine_activity(leg_speed):
-    if leg_speed <= LEG_STANDING_MAX_SPEED:
+def determine_activity(leg_speed_mps):
+    if leg_speed_mps < LEG_STANDING_MAX_SPEED_MPS:
         return "STANDING"
 
-    elif leg_speed < LEG_RUNNING_MIN_SPEED:
+    elif leg_speed_mps <= LEG_RUNNING_MIN_SPEED_MPS:
         return "WALKING"
 
     else:
@@ -171,6 +199,461 @@ def sidebar_text(sidebar, text, y, color=(255, 255, 255), size=0.43):
         1,
         cv2.LINE_AA
     )
+
+
+def draw_name_input_screen(frame, name_buffer, error_message):
+    """Display the participant-name prompt inside the camera window."""
+
+    overlay = frame.copy()
+    dark_layer = np.zeros_like(overlay)
+    overlay = cv2.addWeighted(overlay, 0.25, dark_layer, 0.75, 0)
+
+    frame_height, frame_width = overlay.shape[:2]
+
+    box_width = 540
+    box_height = 250
+    box_left = (frame_width - box_width) // 2
+    box_top = (frame_height - box_height) // 2
+
+    cv2.rectangle(
+        overlay,
+        (box_left, box_top),
+        (box_left + box_width, box_top + box_height),
+        (35, 35, 35),
+        -1
+    )
+
+    cv2.rectangle(
+        overlay,
+        (box_left, box_top),
+        (box_left + box_width, box_top + box_height),
+        (255, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        overlay,
+        "PARTICIPANT SETUP",
+        (box_left + 125, box_top + 45),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        "Name?",
+        (box_left + 55, box_top + 105),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        name_buffer if name_buffer else "_",
+        (box_left + 175, box_top + 105),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        "Type the participant name, then press ENTER",
+        (box_left + 55, box_top + 160),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (220, 220, 220),
+        1,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        "Backspace = erase     Q = quit",
+        (box_left + 55, box_top + 195),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        (180, 180, 180),
+        1,
+        cv2.LINE_AA
+    )
+
+    if error_message:
+        cv2.putText(
+            overlay,
+            error_message,
+            (box_left + 55, box_top + 225),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (0, 100, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+    return overlay
+
+
+def safe_filename(text):
+    """Make a participant name safe for use in a Windows filename."""
+
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", text.strip())
+    return cleaned if cleaned else "Unknown_Participant"
+
+
+def open_trial_csv(participant_name, trial_number):
+    """Create a CSV file and return its file, writer, and path."""
+
+    data_folder = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "gait_data"
+    )
+
+    os.makedirs(data_folder, exist_ok=True)
+
+    filename = "%s_trial_%02d_%s.csv" % (
+        safe_filename(participant_name),
+        trial_number,
+        time.strftime("%Y%m%d_%H%M%S")
+    )
+
+    filepath = os.path.join(data_folder, filename)
+
+    file = open(
+        filepath,
+        "w",
+        newline="",
+        encoding="utf-8"
+    )
+
+    writer = csv.writer(file)
+
+    writer.writerow([
+        "participant_name",
+        "trial_number",
+        "height_meters",
+        "box_width_meters",
+        "box_height_meters",
+        "time_seconds",
+        "sway_displacement_meters",
+        "pelvic_tilt_degrees",
+        "leg_speed_meters_per_second",
+        "activity",
+        "sway_status"
+    ])
+
+    file.flush()
+
+    print("Saving movement data to:")
+    print(filepath)
+
+    return file, writer, filepath
+
+
+def save_trial_graph(
+    graph_samples,
+    displacement_events,
+    csv_filepath
+):
+    """Save sway, pelvic-tilt, and leg-speed graphs for a trial."""
+
+    if plt is None:
+        print(
+            "Graphs were not generated because matplotlib is not installed."
+        )
+        print("Install it with: py -3.12 -m pip install matplotlib")
+        return
+
+    if len(graph_samples) < 2 or not csv_filepath:
+        return
+
+    times = [sample[0] for sample in graph_samples]
+    sway_values = [sample[1] for sample in graph_samples]
+    tilt_values = [sample[2] for sample in graph_samples]
+    leg_speeds = [sample[3] for sample in graph_samples]
+    activities = [sample[4] for sample in graph_samples]
+    inside_box_values = [sample[5] for sample in graph_samples]
+
+    graph_filepath = os.path.splitext(csv_filepath)[0] + ".png"
+
+    figure, axes = plt.subplots(
+        3,
+        1,
+        figsize=(12, 10),
+        sharex=True
+    )
+
+    activity_colors = {
+        "STANDING": "#4C78A8",
+        "WALKING": "#59A14F",
+        "RUNNING": "#F28E2B"
+    }
+
+    # Add activity background regions to each graph.
+    start_index = 0
+
+    for index in range(1, len(activities) + 1):
+        activity_changed = (
+            index == len(activities) or
+            activities[index] != activities[start_index]
+        )
+
+        if activity_changed:
+            start_time = times[start_index]
+            end_time = times[index - 1]
+            color = activity_colors.get(
+                activities[start_index],
+                "#BBBBBB"
+            )
+
+            for axis in axes:
+                axis.axvspan(
+                    start_time,
+                    end_time,
+                    color=color,
+                    alpha=0.10
+                )
+
+            start_index = index
+
+    # Graph 1: sway displacement
+    axes[0].plot(
+        times,
+        sway_values,
+        color="#7B2CBF",
+        linewidth=1.8,
+        label="Sway displacement"
+    )
+
+    outside_times = [
+        times[index]
+        for index, inside in enumerate(inside_box_values)
+        if not inside
+    ]
+
+    outside_values = [
+        sway_values[index]
+        for index, inside in enumerate(inside_box_values)
+        if not inside
+    ]
+
+    axes[0].scatter(
+        outside_times,
+        outside_values,
+        color="red",
+        s=22,
+        label="Outside sway box",
+        zorder=3
+    )
+
+    axes[0].set_ylabel("Displacement (m)")
+    axes[0].set_title("Sway displacement")
+    axes[0].grid(True, alpha=0.3)
+    axes[0].legend(loc="upper right")
+
+    # Graph 2: pelvic tilt
+    axes[1].plot(
+        times,
+        tilt_values,
+        color="#E15759",
+        linewidth=1.8,
+        label="Pelvic tilt"
+    )
+
+    axes[1].axhline(
+        0,
+        color="black",
+        linewidth=1,
+        linestyle="--"
+    )
+
+    axes[1].set_ylabel("Tilt (degrees)")
+    axes[1].set_title(
+        "Pelvic tilt   |   Range: %.1f to %.1f degrees"
+        % (min(tilt_values), max(tilt_values))
+    )
+    axes[1].grid(True, alpha=0.3)
+    axes[1].legend(loc="upper right")
+
+    # Graph 3: leg speed and activity thresholds
+    axes[2].plot(
+        times,
+        leg_speeds,
+        color="#2F4B7C",
+        linewidth=1.8,
+        label="Leg speed"
+    )
+
+    axes[2].axhline(
+        LEG_STANDING_MAX_SPEED_MPS,
+        color="#4C78A8",
+        linestyle="--",
+        linewidth=1.2,
+        label="Standing/walking threshold"
+    )
+
+    axes[2].axhline(
+        LEG_RUNNING_MIN_SPEED_MPS,
+        color="#F28E2B",
+        linestyle="--",
+        linewidth=1.2,
+        label="Walking/running threshold"
+    )
+
+    axes[2].set_ylabel("Speed (m/s)")
+    axes[2].set_xlabel("Trial time (seconds)")
+    axes[2].set_title("Leg speed and activity")
+    axes[2].grid(True, alpha=0.3)
+    axes[2].legend(loc="upper right")
+
+    maximum_displacement = max(sway_values)
+
+    figure.suptitle(
+        "%s - Trial %02d\n"
+        "Maximum displacement: %.3f m | Displacement events: %d"
+        % (
+            participant_name,
+            trial_number,
+            maximum_displacement,
+            len(displacement_events)
+        ),
+        fontsize=14,
+        fontweight="bold"
+    )
+
+    figure.tight_layout(rect=(0, 0, 1, 0.94))
+    figure.savefig(graph_filepath, dpi=160)
+    plt.close(figure)
+
+    print("Saved trial graph to:")
+    print(graph_filepath)
+
+
+def draw_height_input_screen(frame, input_stage, input_buffer, error_message):
+    """Display the height prompt inside the camera window."""
+
+    overlay = frame.copy()
+    dark_layer = np.zeros_like(overlay)
+    overlay = cv2.addWeighted(overlay, 0.25, dark_layer, 0.75, 0)
+
+    frame_height, frame_width = overlay.shape[:2]
+
+    box_width = 520
+    box_height = 250
+    box_left = (frame_width - box_width) // 2
+    box_top = (frame_height - box_height) // 2
+
+    cv2.rectangle(
+        overlay,
+        (box_left, box_top),
+        (box_left + box_width, box_top + box_height),
+        (35, 35, 35),
+        -1
+    )
+
+    cv2.rectangle(
+        overlay,
+        (box_left, box_top),
+        (box_left + box_width, box_top + box_height),
+        (255, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        overlay,
+        "HEIGHT SETUP",
+        (box_left + 145, box_top + 45),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    prompt = "Feet?" if input_stage == "feet" else "Inches?"
+
+    cv2.putText(
+        overlay,
+        prompt,
+        (box_left + 55, box_top + 105),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        input_buffer if input_buffer else "_",
+        (box_left + 245, box_top + 105),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        "Type a number, then press ENTER",
+        (box_left + 55, box_top + 160),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (220, 220, 220),
+        1,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        "Backspace = erase     Q = quit",
+        (box_left + 55, box_top + 195),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        (180, 180, 180),
+        1,
+        cv2.LINE_AA
+    )
+
+    if error_message:
+        cv2.putText(
+            overlay,
+            error_message,
+            (box_left + 55, box_top + 225),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (0, 100, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+    return overlay
+
+
+def estimate_body_height_pixels(landmarks, frame_height):
+    """Estimate visible body height for the height-based scale."""
+
+    visible_y_values = [
+        landmark.y * frame_height
+        for landmark in landmarks
+        if landmark.visibility >= MIN_VISIBILITY
+        and 0.0 <= landmark.y <= 1.0
+    ]
+
+    if len(visible_y_values) < 5:
+        return None
+
+    body_height = max(visible_y_values) - min(visible_y_values)
+
+    return body_height if body_height > 0 else None
 
 
 # ============================================================
@@ -345,7 +828,9 @@ def draw_displacement_events(
 def draw_displacement_legend(
     frame,
     events,
-    current_playback_time
+    current_playback_time,
+    maximum_displacement=None,
+    measurement_unit="m"
 ):
     """
     Shows four displacement events at a time.
@@ -375,14 +860,27 @@ def draw_displacement_legend(
 
     cv2.putText(
         frame,
-        "SWAY EVENTS",
-        (panel_left + 35, panel_top + 30),
+        "SWAY EVENTS: %d" % len(events),
+        (panel_left + 25, panel_top + 30),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.55,
         (0, 255, 255),
         2,
         cv2.LINE_AA
     )
+
+    if maximum_displacement is not None:
+        cv2.putText(
+            frame,
+            "Max displacement: %.3f %s"
+            % (maximum_displacement, measurement_unit),
+            (panel_left + 25, panel_top + 55),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.43,
+            (255, 220, 150),
+            1,
+            cv2.LINE_AA
+        )
 
     visible_events = [
         event
@@ -395,7 +893,7 @@ def draw_displacement_legend(
         cv2.putText(
             frame,
             "No events yet",
-            (panel_left + 45, panel_top + 70),
+            (panel_left + 45, panel_top + 100),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.45,
             (200, 200, 200),
@@ -433,7 +931,7 @@ def draw_displacement_legend(
         scroll_start + LEGEND_VISIBLE_EVENTS
     ]
 
-    y = panel_top + 65
+    y = panel_top + 88
 
     for event in events_to_show:
 
@@ -452,10 +950,11 @@ def draw_displacement_legend(
 
         cv2.putText(
             frame,
-            "D%d: %.1f px"
+            "D%d: %.3f %s"
             % (
                 event["number"],
-                event["distance"]
+                event["distance"],
+                event.get("unit", "px")
             ),
             (panel_left + 45, y),
             cv2.FONT_HERSHEY_SIMPLEX,
@@ -614,11 +1113,47 @@ def draw_activity_timeline(playback, history, playback_time):
 # PLAYBACK WINDOW
 # ============================================================
 
+def interpolate_history_record(history, playback_time):
+    """Interpolate between saved samples for smooth playback."""
+
+    if len(history) == 0:
+        return None
+
+    if playback_time <= history[0][0]:
+        return history[0]
+
+    for index in range(1, len(history)):
+        previous = history[index - 1]
+        current = history[index]
+
+        if playback_time <= current[0]:
+            time_span = current[0] - previous[0]
+
+            if time_span <= 0:
+                return current
+
+            fraction = (
+                playback_time - previous[0]
+            ) / time_span
+
+            return (
+                playback_time,
+                previous[1] + fraction * (current[1] - previous[1]),
+                previous[2] + fraction * (current[2] - previous[2]),
+                current[3],
+                previous[4] + fraction * (current[4] - previous[4]),
+                previous[5] + fraction * (current[5] - previous[5]),
+                current[6]
+            )
+
+    return history[-1]
+
 def make_playback_frame(
     history,
     events,
     box_center,
-    playback_index
+    playback_time,
+    measurement_unit="px"
 ):
     playback_width = 900
     playback_height = 650
@@ -650,24 +1185,35 @@ def make_playback_frame(
 
     scale = min(scale_x, scale_y)
 
-    offset_x = margin
-
-    offset_y = (
-        playback_camera_bottom -
-        CAMERA_HEIGHT * scale
-    ) / 2
+    # Zoom the sway area so small displacements are easier to see.
+    PLAYBACK_SWAY_ZOOM = 3.0
+    playback_view_center_x = (
+        playback_camera_right // 2
+    )
+    playback_view_center_y = (
+        playback_camera_bottom // 2
+    )
 
     def convert_point(point_x, point_y):
         return (
-            int(offset_x + point_x * scale),
-            int(offset_y + point_y * scale)
+            int(
+                playback_view_center_x +
+                (point_x - box_center[0]) *
+                scale * PLAYBACK_SWAY_ZOOM
+            ),
+            int(
+                playback_view_center_y +
+                (point_y - box_center[1]) *
+                scale * PLAYBACK_SWAY_ZOOM
+            )
         )
 
-    # Camera-frame border
+    # Border for the enlarged sway view
     cv2.rectangle(
         playback,
-        convert_point(0, 0),
-        convert_point(CAMERA_WIDTH, CAMERA_HEIGHT),
+        (margin, margin),
+        (playback_camera_right - margin,
+         playback_camera_bottom - margin),
         (100, 100, 100),
         2
     )
@@ -695,13 +1241,26 @@ def make_playback_frame(
         -1
     )
 
-    visible_history = history[:playback_index + 1]
+    current_playback_time = playback_time
+    maximum_displacement = max(
+        record[4]
+        for record in history
+    ) if len(history) > 0 else None
 
-    current_playback_time = 0
+    tilt_values = [
+        record[5]
+        for record in history
+    ]
 
-    if len(visible_history) > 0:
+    pelvic_tilt_min = min(tilt_values) if tilt_values else 0.0
+    pelvic_tilt_max = max(tilt_values) if tilt_values else 0.0
 
-        current_record = visible_history[-1]
+    current_record = interpolate_history_record(
+        history,
+        playback_time
+    )
+
+    if current_record is not None:
 
         current_x = current_record[1]
         current_y = current_record[2]
@@ -798,8 +1357,20 @@ def make_playback_frame(
 
         cv2.putText(
             playback,
+            "Range: %.1f to %.1f deg"
+            % (pelvic_tilt_min, pelvic_tilt_max),
+            (tracker_left + 28, tracker_top + 60),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.37,
+            (255, 210, 130),
+            1,
+            cv2.LINE_AA
+        )
+
+        cv2.putText(
+            playback,
             "Activity: %s" % current_activity,
-            (tracker_left + 25, tracker_top + 195),
+            (tracker_left + 25, tracker_top + 215),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
             activity_color(current_activity),
@@ -807,23 +1378,13 @@ def make_playback_frame(
             cv2.LINE_AA
         )
 
-        cv2.putText(
-            playback,
-            "Displacement: %.1f px"
-            % current_displacement,
-            (tracker_left + 18, tracker_top + 220),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            (255, 255, 255),
-            1,
-            cv2.LINE_AA
-        )
-
     # Scrolling legend
     draw_displacement_legend(
         playback,
         events,
-        current_playback_time
+        current_playback_time,
+        maximum_displacement,
+        measurement_unit
     )
 
     # Activity timeline
@@ -869,8 +1430,8 @@ def make_playback_frame(
 
         cv2.putText(
             playback,
-            "Maximum displacement: %.1f px"
-            % maximum_displacement,
+            "Maximum displacement: %.3f %s"
+            % (maximum_displacement, measurement_unit),
             (300, 625),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.50,
@@ -900,7 +1461,8 @@ def close_displacement_event(
                 "x": event_x,
                 "y": event_y,
                 "distance": event_distance,
-                "activity": event_activity
+                "activity": event_activity,
+                "unit": "m" if meters_per_pixel is not None else "px"
             }
         )
 
@@ -952,7 +1514,21 @@ cv2.setWindowProperty(
 # TRIAL VARIABLES
 # ============================================================
 
-trial_state = "CALIBRATING"
+trial_state = "NAME_INPUT"
+
+participant_name = ""
+name_input_buffer = ""
+name_input_error = ""
+trial_number = 1
+
+height_input_stage = "feet"
+height_input_buffer = ""
+height_input_error = ""
+height_feet = None
+height_inches = None
+user_height_meters = None
+body_height_samples = []
+meters_per_pixel = None
 
 calibration_start = None
 calibration_samples = []
@@ -967,6 +1543,7 @@ recording_start = None
 # time, waist_x, waist_y, inside_box,
 # displacement, pelvic_tilt, activity
 session_history = []
+graph_samples = []
 
 # Completed out-and-return displacement events
 displacement_events = []
@@ -981,6 +1558,7 @@ event_activity = ""
 
 playback_active = False
 playback_index = 0
+playback_start_time = None
 
 previous_leg_points = {}
 previous_leg_time = None
@@ -991,8 +1569,15 @@ pelvic_tilt_value = None
 leg_speed = 0
 sway_displacement = 0
 sway_status = "CALIBRATING"
+measurement_unit = "px"
 
 fullscreen = True
+
+csv_file = None
+csv_writer = None
+csv_filepath = ""
+csv_last_time = -1.0
+last_recorded_time = -1.0
 
 
 # ============================================================
@@ -1019,6 +1604,7 @@ while True:
     pelvic_tilt_value = None
     leg_speed = 0
     sway_displacement = 0
+    measurement_unit = "px"
 
     thigh_left = None
     thigh_right = None
@@ -1051,6 +1637,18 @@ while True:
             event_y,
             event_distance,
             event_activity
+        )
+
+        if csv_file is not None:
+            csv_file.flush()
+            csv_file.close()
+            csv_file = None
+            csv_writer = None
+
+        save_trial_graph(
+            graph_samples,
+            displacement_events,
+            csv_filepath
         )
 
 
@@ -1109,23 +1707,29 @@ while True:
 
         if len(current_leg_speeds) > 0:
 
-            leg_speed = sum(
+            leg_speed_pixels = sum(
                 current_leg_speeds
             ) / len(current_leg_speeds)
 
-            leg_speed_history.append(leg_speed)
+            if meters_per_pixel is not None:
+                leg_speed = (
+                    leg_speed_pixels * meters_per_pixel
+                )
+                leg_speed_history.append(leg_speed)
+            else:
+                leg_speed = 0
 
         previous_leg_points = current_leg_points
         previous_leg_time = current_time
 
         if len(leg_speed_history) > 0:
 
-            average_leg_speed = sum(
+            average_leg_speed_mps = sum(
                 leg_speed_history
             ) / len(leg_speed_history)
 
             activity = determine_activity(
-                average_leg_speed
+                average_leg_speed_mps
             )
 
         else:
@@ -1266,24 +1870,69 @@ while True:
                     current_time - calibration_start
                 )
 
-                calibration_samples.append(waist)
+                # Ignore the first couple of seconds so the participant
+                # has time to become still before samples are collected.
+                if calibration_elapsed >= CALIBRATION_SETTLING_SECONDS:
+                    calibration_samples.append(waist)
+
+                body_height_pixels = estimate_body_height_pixels(
+                    landmarks,
+                    frame_height
+                )
+
+                if body_height_pixels is not None:
+                    body_height_samples.append(body_height_pixels)
 
                 if calibration_elapsed >= CALIBRATION_DURATION_SECONDS:
 
-                    average_x = sum(
-                        point[0]
-                        for point in calibration_samples
-                    ) / len(calibration_samples)
+                    if len(calibration_samples) > 0:
+                        # Median is more resistant than an average to an
+                        # occasional MediaPipe tracking jump.
+                        median_x = np.median([
+                            point[0]
+                            for point in calibration_samples
+                        ])
 
-                    average_y = sum(
-                        point[1]
-                        for point in calibration_samples
-                    ) / len(calibration_samples)
+                        median_y = np.median([
+                            point[1]
+                            for point in calibration_samples
+                        ])
 
-                    box_center = (
-                        int(average_x),
-                        int(average_y)
-                    )
+                        box_center = (
+                            int(median_x),
+                            int(median_y)
+                        )
+
+                    if (
+                        user_height_meters is not None and
+                        len(body_height_samples) > 0
+                    ):
+                        average_body_height = (
+                            sum(body_height_samples) /
+                            len(body_height_samples)
+                        )
+
+                        if average_body_height > 0:
+                            meters_per_pixel = (
+                                user_height_meters /
+                                average_body_height
+                            )
+
+                            BOX_WIDTH_PIXELS = max(
+                                1,
+                                int(
+                                    BOX_WIDTH_METERS /
+                                    meters_per_pixel
+                                )
+                            )
+
+                            BOX_HEIGHT_PIXELS = max(
+                                1,
+                                int(
+                                    BOX_HEIGHT_METERS /
+                                    meters_per_pixel
+                                )
+                            )
 
                     box_ready = True
                     trial_state = "COUNTDOWN"
@@ -1306,6 +1955,7 @@ while True:
                     recording_start = current_time
 
                     session_history = []
+                    graph_samples = []
                     displacement_events = []
 
                     event_active = False
@@ -1314,6 +1964,19 @@ while True:
                     event_y = None
                     event_distance = 0.0
                     event_activity = ""
+
+                    if csv_file is not None:
+                        csv_file.close()
+
+                    csv_file, csv_writer, csv_filepath = (
+                        open_trial_csv(
+                            participant_name,
+                            trial_number
+                        )
+                    )
+
+                    csv_last_time = -1.0
+                    last_recorded_time = -1.0
 
 
             # ------------------------------------------------
@@ -1348,6 +2011,10 @@ while True:
                     box_center
                 )
 
+                if meters_per_pixel is not None:
+                    sway_displacement *= meters_per_pixel
+                    measurement_unit = "m"
+
                 if inside_box:
 
                     sway_status = "LOW SWAY"
@@ -1372,17 +2039,35 @@ while True:
                         else 0.0
                     )
 
-                    session_history.append(
-                        (
-                            recording_elapsed,
-                            waist[0],
-                            waist[1],
-                            inside_box,
-                            sway_displacement,
-                            tilt_for_history,
-                            activity
+                    if (
+                        last_recorded_time < 0 or
+                        recording_elapsed - last_recorded_time >=
+                        DATA_RECORD_INTERVAL_SECONDS
+                    ):
+                        session_history.append(
+                            (
+                                recording_elapsed,
+                                waist[0],
+                                waist[1],
+                                inside_box,
+                                sway_displacement,
+                                tilt_for_history,
+                                activity
+                            )
                         )
-                    )
+
+                        last_recorded_time = recording_elapsed
+
+                        graph_samples.append(
+                            (
+                                recording_elapsed,
+                                sway_displacement,
+                                tilt_for_history,
+                                leg_speed,
+                                activity,
+                                inside_box
+                            )
+                        )
 
 
                     # Start displacement event
@@ -1550,6 +2235,37 @@ while True:
 
 
     # ========================================================
+    # SAVE CURRENT RECORDING SAMPLE TO CSV
+    # ========================================================
+
+    if (
+        trial_state == "RECORDING" and
+        csv_writer is not None and
+        len(session_history) > 0
+    ):
+        current_record = session_history[-1]
+        record_time = current_record[0]
+
+        if record_time > csv_last_time:
+            csv_writer.writerow([
+                participant_name,
+                trial_number,
+                "%.5f" % user_height_meters,
+                "%.5f" % BOX_WIDTH_METERS,
+                "%.5f" % BOX_HEIGHT_METERS,
+                "%.5f" % current_record[0],
+                "%.6f" % current_record[4],
+                "%.5f" % current_record[5],
+                "%.5f" % leg_speed,
+                current_record[6],
+                sway_status
+            ])
+
+            csv_file.flush()
+            csv_last_time = record_time
+
+
+    # ========================================================
     # TRIAL MESSAGE
     # ========================================================
 
@@ -1567,16 +2283,34 @@ while True:
                 current_time - calibration_start
             )
 
-            remaining = max(
-                0,
-                CALIBRATION_DURATION_SECONDS -
-                calibration_elapsed
-            )
+            if calibration_elapsed < CALIBRATION_SETTLING_SECONDS:
+                remaining = max(
+                    0,
+                    CALIBRATION_SETTLING_SECONDS -
+                    calibration_elapsed
+                )
 
-            trial_message = (
-                "Calibrating: %.1f sec"
-                % remaining
-            )
+                trial_message = (
+                    "Get still: %.1f sec"
+                    % remaining
+                )
+
+            else:
+                measurement_elapsed = (
+                    calibration_elapsed -
+                    CALIBRATION_SETTLING_SECONDS
+                )
+
+                remaining = max(
+                    0,
+                    CALIBRATION_MEASUREMENT_SECONDS -
+                    measurement_elapsed
+                )
+
+                trial_message = (
+                    "Calibrating: %.1f sec"
+                    % remaining
+                )
 
 
     elif trial_state == "COUNTDOWN":
@@ -1691,6 +2425,15 @@ while True:
 
     sidebar_text(
         sidebar,
+        "Participant: " + (participant_name or "not entered"),
+        y,
+        size=0.40
+    )
+
+    y += 21
+
+    sidebar_text(
+        sidebar,
         "Activity: " + activity,
         y
     )
@@ -1699,7 +2442,7 @@ while True:
 
     sidebar_text(
         sidebar,
-        "Leg speed: %.1f px/s" % leg_speed,
+        "Leg speed: %.2f m/s" % leg_speed,
         y
     )
 
@@ -1754,8 +2497,8 @@ while True:
 
     sidebar_text(
         sidebar,
-        "Center distance: %.1f px"
-        % sway_displacement,
+        "Center distance: %.3f %s"
+        % (sway_displacement, measurement_unit),
         y
     )
 
@@ -1763,60 +2506,13 @@ while True:
 
     sidebar_text(
         sidebar,
-        "Box: %d x %d px"
+        "Box: %.0f x %.0f cm"
         % (
-            BOX_WIDTH_PIXELS,
-            BOX_HEIGHT_PIXELS
+            BOX_WIDTH_METERS * 100,
+            BOX_HEIGHT_METERS * 100
         ),
         y
     )
-
-    y += 29
-
-    sidebar_text(
-        sidebar,
-        "LEG SEGMENTS",
-        y,
-        (0, 255, 255),
-        0.45
-    )
-
-    y += 21
-
-    if thigh_left is not None:
-
-        sidebar_text(
-            sidebar,
-            "Thigh L/R: %.1f / %.1f px"
-            % (
-                thigh_left,
-                thigh_right
-            ),
-            y,
-            size=0.40
-        )
-
-        y += 20
-
-        sidebar_text(
-            sidebar,
-            "Shin L/R: %.1f / %.1f px"
-            % (
-                shin_left,
-                shin_right
-            ),
-            y,
-            size=0.40
-        )
-
-    else:
-
-        sidebar_text(
-            sidebar,
-            "Leg measurements unavailable",
-            y,
-            size=0.40
-        )
 
     y += 29
 
@@ -1874,6 +2570,21 @@ while True:
         size=0.40
     )
 
+    if trial_state == "NAME_INPUT":
+        frame = draw_name_input_screen(
+            frame,
+            name_input_buffer,
+            name_input_error
+        )
+
+    elif trial_state == "HEIGHT_INPUT":
+        frame = draw_height_input_screen(
+            frame,
+            height_input_stage,
+            height_input_buffer,
+            height_input_error
+        )
+
 
     # ========================================================
     # LIVE DISPLAY
@@ -1895,20 +2606,26 @@ while True:
 
     if playback_active and len(session_history) > 0:
 
+        if playback_start_time is None:
+            playback_start_time = time.time()
+
+        playback_time = min(
+            time.time() - playback_start_time,
+            session_history[-1][0]
+        )
+
         playback_frame = make_playback_frame(
             session_history,
             displacement_events,
             box_center,
-            playback_index
+            playback_time,
+            "m" if meters_per_pixel is not None else "px"
         )
 
         cv2.imshow(
             PLAYBACK_WINDOW_NAME,
             playback_frame
         )
-
-        if playback_index < len(session_history) - 1:
-            playback_index += 1
 
     elif not playback_active:
 
@@ -1927,18 +2644,136 @@ while True:
     key = cv2.waitKey(1) & 0xFF
 
 
+    # On-screen participant-name input at startup
+    if trial_state == "NAME_INPUT":
+
+        if key == ord("q"):
+            break
+
+        elif key in (8, 127):
+            name_input_buffer = name_input_buffer[:-1]
+            name_input_error = ""
+
+        elif 32 <= key <= 126:
+            name_input_buffer += chr(key)
+            name_input_error = ""
+
+        elif key in (10, 13):
+            entered_name = name_input_buffer.strip()
+
+            if entered_name == "":
+                name_input_error = "Please enter a name."
+
+            else:
+                participant_name = entered_name
+                name_input_buffer = ""
+                name_input_error = ""
+                trial_state = "HEIGHT_INPUT"
+
+        continue
+
+
+    # On-screen height input at startup
+    elif trial_state == "HEIGHT_INPUT":
+
+        if key == ord("q"):
+            break
+
+        elif key in (8, 127):
+            height_input_buffer = height_input_buffer[:-1]
+            height_input_error = ""
+
+        elif ord("0") <= key <= ord("9"):
+            height_input_buffer += chr(key)
+            height_input_error = ""
+
+        elif key in (10, 13):
+
+            if height_input_buffer == "":
+                height_input_error = "Please enter a number."
+
+            else:
+                entered_value = int(height_input_buffer)
+
+                if height_input_stage == "feet":
+
+                    if entered_value < 1 or entered_value > 8:
+                        height_input_error = (
+                            "Enter feet from 1 to 8."
+                        )
+
+                    else:
+                        height_feet = entered_value
+                        height_input_stage = "inches"
+                        height_input_buffer = ""
+                        height_input_error = ""
+
+                else:
+
+                    if entered_value > 11:
+                        height_input_error = (
+                            "Enter inches from 0 to 11."
+                        )
+
+                    else:
+                        height_inches = entered_value
+
+                        total_inches = (
+                            height_feet * 12 +
+                            height_inches
+                        )
+
+                        user_height_meters = (
+                            total_inches * 0.0254
+                        )
+
+                        BOX_WIDTH_METERS = (
+                            user_height_meters *
+                            BOX_WIDTH_PERCENT_OF_HEIGHT
+                        )
+
+                        BOX_HEIGHT_METERS = (
+                            user_height_meters *
+                            BOX_HEIGHT_PERCENT_OF_HEIGHT
+                        )
+
+                        trial_state = "CALIBRATING"
+                        calibration_start = None
+                        calibration_samples = []
+                        body_height_samples = []
+                        meters_per_pixel = None
+
+                        height_input_buffer = ""
+                        height_input_error = ""
+
+        continue
+
+
     # Quit
     if key == ord("q"):
+        if csv_file is not None:
+            csv_file.flush()
+            csv_file.close()
         break
 
 
     # New trial
     elif key == ord("r"):
 
+        if csv_file is not None:
+            csv_file.flush()
+            csv_file.close()
+            csv_file = None
+            csv_writer = None
+
+        trial_number += 1
+
         trial_state = "CALIBRATING"
 
         calibration_start = None
         calibration_samples = []
+        body_height_samples = []
+        meters_per_pixel = None
 
         box_center = None
         box_ready = False
@@ -1958,6 +2793,7 @@ while True:
 
         playback_active = False
         playback_index = 0
+        playback_start_time = None
 
         previous_leg_points = {}
         previous_leg_time = None
@@ -1985,8 +2821,11 @@ while True:
             if playback_active:
 
                 playback_index = 0
+                playback_start_time = time.time()
 
             else:
+
+                playback_start_time = None
 
                 try:
                     cv2.destroyWindow(
@@ -2024,6 +2863,7 @@ while True:
     elif key == 27:
 
         playback_active = False
+        playback_start_time = None
 
         try:
             cv2.destroyWindow(
@@ -2039,4 +2879,8 @@ while True:
 
 camera.release()
 pose.close()
+
+if csv_file is not None:
+    csv_file.close()
+
 cv2.destroyAllWindows()
