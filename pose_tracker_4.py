@@ -37,7 +37,8 @@ BOX_HEIGHT_METERS = 0.0
 BOX_WIDTH_PIXELS = 100
 BOX_HEIGHT_PIXELS = 100
 
-# Save one movement sample every 0.1 seconds.
+# Save one movement sample every processed camera frame.
+DATA_RECORD_EVERY_FRAME = True
 DATA_RECORD_INTERVAL_SECONDS = 0.1
 
 # Trial timing
@@ -132,6 +133,252 @@ def distance(point_a, point_b):
         (point_b[0] - point_a[0]) ** 2 +
         (point_b[1] - point_a[1]) ** 2
     )
+
+
+EXPORT_LANDMARKS = {
+    "left_hip": 23,
+    "right_hip": 24,
+    "left_knee": 25,
+    "right_knee": 26,
+    "left_ankle": 27,
+    "right_ankle": 28,
+    "left_heel": 29,
+    "right_heel": 30,
+    "left_toe": 31,
+    "right_toe": 32,
+    "left_shoulder": 11,
+    "right_shoulder": 12
+}
+
+
+def landmark_export_values(landmarks, index, width, height):
+    """Return x, y, normalized z, and visibility for one landmark."""
+
+    if landmarks is None:
+        return "", "", "", ""
+
+    landmark = landmarks[index]
+
+    return (
+        int(landmark.x * width),
+        int(landmark.y * height),
+        float(landmark.z),
+        float(landmark.visibility)
+    )
+
+
+def pose_point(landmarks, index, width, height):
+    """Return a point only when the landmark is sufficiently visible."""
+
+    if landmarks is None or not visible(landmarks, index):
+        return None
+
+    point = landmark_export_values(
+        landmarks,
+        index,
+        width,
+        height
+    )
+
+    return point[0], point[1]
+
+
+def angle_at_joint(point_a, joint, point_c):
+    """Calculate the interior angle at a joint in degrees."""
+
+    if point_a is None or joint is None or point_c is None:
+        return ""
+
+    vector_a = np.array([
+        point_a[0] - joint[0],
+        point_a[1] - joint[1]
+    ], dtype=float)
+
+    vector_c = np.array([
+        point_c[0] - joint[0],
+        point_c[1] - joint[1]
+    ], dtype=float)
+
+    denominator = (
+        np.linalg.norm(vector_a) *
+        np.linalg.norm(vector_c)
+    )
+
+    if denominator == 0:
+        return ""
+
+    cosine_value = np.dot(vector_a, vector_c) / denominator
+    cosine_value = np.clip(cosine_value, -1.0, 1.0)
+
+    return math.degrees(math.acos(cosine_value))
+
+
+def segment_angle(point_a, point_b):
+    """Return a segment's angle relative to the horizontal axis."""
+
+    if point_a is None or point_b is None:
+        return ""
+
+    dx = point_b[0] - point_a[0]
+    dy = point_b[1] - point_a[1]
+
+    return math.degrees(math.atan2(-dy, dx))
+
+
+def build_pose_export_features(
+    landmarks,
+    width,
+    height,
+    pelvic_tilt,
+    sway_displacement,
+    leg_speed
+):
+    """Build all per-frame pose features for the CSV export."""
+
+    features = {}
+
+    for name, index in EXPORT_LANDMARKS.items():
+        values = landmark_export_values(
+            landmarks,
+            index,
+            width,
+            height
+        )
+
+        features[name + "_x_pixels"] = values[0]
+        features[name + "_y_pixels"] = values[1]
+        features[name + "_z_normalized"] = values[2]
+        features[name + "_visibility"] = values[3]
+
+    left_hip = pose_point(landmarks, 23, width, height)
+    right_hip = pose_point(landmarks, 24, width, height)
+    left_knee = pose_point(landmarks, 25, width, height)
+    right_knee = pose_point(landmarks, 26, width, height)
+    left_ankle = pose_point(landmarks, 27, width, height)
+    right_ankle = pose_point(landmarks, 28, width, height)
+    left_heel = pose_point(landmarks, 29, width, height)
+    right_heel = pose_point(landmarks, 30, width, height)
+    left_toe = pose_point(landmarks, 31, width, height)
+    right_toe = pose_point(landmarks, 32, width, height)
+    left_shoulder = pose_point(landmarks, 11, width, height)
+    right_shoulder = pose_point(landmarks, 12, width, height)
+
+    pelvis_center = midpoint(left_hip, right_hip) \
+        if left_hip is not None and right_hip is not None else None
+
+    shoulder_center = midpoint(left_shoulder, right_shoulder) \
+        if left_shoulder is not None and right_shoulder is not None else None
+
+    features["pelvis_center_x_pixels"] = (
+        pelvis_center[0] if pelvis_center is not None else ""
+    )
+    features["pelvis_center_y_pixels"] = (
+        pelvis_center[1] if pelvis_center is not None else ""
+    )
+
+    features["shoulder_center_x_pixels"] = (
+        shoulder_center[0] if shoulder_center is not None else ""
+    )
+    features["shoulder_center_y_pixels"] = (
+        shoulder_center[1] if shoulder_center is not None else ""
+    )
+
+    features["left_hip_angle_degrees"] = angle_at_joint(
+        shoulder_center,
+        left_hip,
+        left_knee
+    )
+
+    features["right_hip_angle_degrees"] = angle_at_joint(
+        shoulder_center,
+        right_hip,
+        right_knee
+    )
+
+    features["left_knee_angle_degrees"] = angle_at_joint(
+        left_hip,
+        left_knee,
+        left_ankle
+    )
+
+    features["right_knee_angle_degrees"] = angle_at_joint(
+        right_hip,
+        right_knee,
+        right_ankle
+    )
+
+    features["left_ankle_foot_angle_degrees"] = angle_at_joint(
+        left_knee,
+        left_ankle,
+        left_toe
+    )
+
+    features["right_ankle_foot_angle_degrees"] = angle_at_joint(
+        right_knee,
+        right_ankle,
+        right_toe
+    )
+
+    features["left_thigh_angle_degrees"] = segment_angle(
+        left_hip,
+        left_knee
+    )
+
+    features["right_thigh_angle_degrees"] = segment_angle(
+        right_hip,
+        right_knee
+    )
+
+    features["left_shank_angle_degrees"] = segment_angle(
+        left_knee,
+        left_ankle
+    )
+
+    features["right_shank_angle_degrees"] = segment_angle(
+        right_knee,
+        right_ankle
+    )
+
+    features["pelvic_tilt_degrees"] = pelvic_tilt \
+        if pelvic_tilt is not None else ""
+    features["pelvic_displacement_meters"] = sway_displacement
+    features["leg_speed_meters_per_second"] = leg_speed
+
+    return features
+
+
+def pose_export_column_names():
+    columns = []
+
+    for name in EXPORT_LANDMARKS:
+        columns.extend([
+            name + "_x_pixels",
+            name + "_y_pixels",
+            name + "_z_normalized",
+            name + "_visibility"
+        ])
+
+    columns.extend([
+        "pelvis_center_x_pixels",
+        "pelvis_center_y_pixels",
+        "shoulder_center_x_pixels",
+        "shoulder_center_y_pixels",
+        "left_hip_angle_degrees",
+        "right_hip_angle_degrees",
+        "left_knee_angle_degrees",
+        "right_knee_angle_degrees",
+        "left_ankle_foot_angle_degrees",
+        "right_ankle_foot_angle_degrees",
+        "left_thigh_angle_degrees",
+        "right_thigh_angle_degrees",
+        "left_shank_angle_degrees",
+        "right_shank_angle_degrees",
+        "pelvic_displacement_meters",
+        "pelvic_tilt_degrees",
+        "leg_speed_meters_per_second"
+    ])
+
+    return columns
 
 
 def midpoint(point_a, point_b):
@@ -301,6 +548,105 @@ def draw_name_input_screen(frame, name_buffer, error_message):
     return overlay
 
 
+def draw_speed_input_screen(frame, speed_buffer, error_message):
+    """Display the treadmill-speed prompt inside the camera window."""
+
+    overlay = frame.copy()
+    dark_layer = np.zeros_like(overlay)
+    overlay = cv2.addWeighted(overlay, 0.25, dark_layer, 0.75, 0)
+
+    frame_height, frame_width = overlay.shape[:2]
+    box_width = 540
+    box_height = 250
+    box_left = (frame_width - box_width) // 2
+    box_top = (frame_height - box_height) // 2
+
+    cv2.rectangle(
+        overlay,
+        (box_left, box_top),
+        (box_left + box_width, box_top + box_height),
+        (35, 35, 35),
+        -1
+    )
+
+    cv2.rectangle(
+        overlay,
+        (box_left, box_top),
+        (box_left + box_width, box_top + box_height),
+        (255, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        overlay,
+        "TREADMILL SETUP",
+        (box_left + 135, box_top + 45),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        "Speed (mph)?",
+        (box_left + 55, box_top + 105),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.72,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        speed_buffer if speed_buffer else "_",
+        (box_left + 285, box_top + 105),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        "Type a number, then press ENTER",
+        (box_left + 55, box_top + 160),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (220, 220, 220),
+        1,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        overlay,
+        "Example: 6.5     Backspace = erase     Q = quit",
+        (box_left + 55, box_top + 195),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (180, 180, 180),
+        1,
+        cv2.LINE_AA
+    )
+
+    if error_message:
+        cv2.putText(
+            overlay,
+            error_message,
+            (box_left + 55, box_top + 225),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (0, 100, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+    return overlay
+
+
 def safe_filename(text):
     """Make a participant name safe for use in a Windows filename."""
 
@@ -336,15 +682,19 @@ def open_trial_csv(participant_name, trial_number):
     writer = csv.writer(file)
 
     writer.writerow([
-        "participant_name",
+        "participant_id",
+        "session_id",
+        "trial_id",
         "trial_number",
         "height_meters",
         "box_width_meters",
         "box_height_meters",
+        "frame_number",
         "time_seconds",
-        "sway_displacement_meters",
-        "pelvic_tilt_degrees",
-        "leg_speed_meters_per_second",
+        "camera_frame_rate_hz",
+        "treadmill_speed_mph",
+        "treadmill_speed_meters_per_second"
+    ] + pose_export_column_names() + [
         "activity",
         "sway_status"
     ])
@@ -1520,6 +1870,8 @@ participant_name = ""
 name_input_buffer = ""
 name_input_error = ""
 trial_number = 1
+session_id = time.strftime("%Y%m%d_%H%M%S")
+trial_id = ""
 
 height_input_stage = "feet"
 height_input_buffer = ""
@@ -1527,6 +1879,10 @@ height_input_error = ""
 height_feet = None
 height_inches = None
 user_height_meters = None
+treadmill_speed_input_buffer = ""
+treadmill_speed_input_error = ""
+treadmill_speed_mph = 0.0
+treadmill_speed_mps = 0.0
 body_height_samples = []
 meters_per_pixel = None
 
@@ -1578,6 +1934,12 @@ csv_writer = None
 csv_filepath = ""
 csv_last_time = -1.0
 last_recorded_time = -1.0
+trial_frame_number = 0
+
+camera_frame_rate = camera.get(cv2.CAP_PROP_FPS)
+
+if camera_frame_rate is None or camera_frame_rate <= 0:
+    camera_frame_rate = 30.0
 
 
 # ============================================================
@@ -1600,6 +1962,7 @@ while True:
     results = pose.process(rgb_frame)
 
     current_time = time.time()
+    landmarks = None
 
     pelvic_tilt_value = None
     leg_speed = 0
@@ -1953,6 +2316,11 @@ while True:
 
                     trial_state = "RECORDING"
                     recording_start = current_time
+                    trial_id = "%s_trial_%02d" % (
+                        safe_filename(participant_name),
+                        trial_number
+                    )
+                    trial_frame_number = 0
 
                     session_history = []
                     graph_samples = []
@@ -2040,6 +2408,7 @@ while True:
                     )
 
                     if (
+                        DATA_RECORD_EVERY_FRAME or
                         last_recorded_time < 0 or
                         recording_elapsed - last_recorded_time >=
                         DATA_RECORD_INTERVAL_SECONDS
@@ -2241,23 +2610,40 @@ while True:
     if (
         trial_state == "RECORDING" and
         csv_writer is not None and
-        len(session_history) > 0
+        recording_start is not None
     ):
-        current_record = session_history[-1]
-        record_time = current_record[0]
+        record_time = current_time - recording_start
 
         if record_time > csv_last_time:
+            trial_frame_number += 1
+
+            export_features = build_pose_export_features(
+                landmarks,
+                frame_width,
+                frame_height,
+                pelvic_tilt_value,
+                sway_displacement,
+                leg_speed
+            )
+
             csv_writer.writerow([
                 participant_name,
+                session_id,
+                trial_id,
                 trial_number,
                 "%.5f" % user_height_meters,
                 "%.5f" % BOX_WIDTH_METERS,
                 "%.5f" % BOX_HEIGHT_METERS,
-                "%.5f" % current_record[0],
-                "%.6f" % current_record[4],
-                "%.5f" % current_record[5],
-                "%.5f" % leg_speed,
-                current_record[6],
+                trial_frame_number,
+                "%.5f" % record_time,
+                "%.3f" % camera_frame_rate,
+                "%.3f" % treadmill_speed_mph,
+                "%.5f" % treadmill_speed_mps
+            ] + [
+                export_features[column]
+                for column in pose_export_column_names()
+            ] + [
+                activity,
                 sway_status
             ])
 
@@ -2585,6 +2971,13 @@ while True:
             height_input_error
         )
 
+    elif trial_state == "TREADMILL_INPUT":
+        frame = draw_speed_input_screen(
+            frame,
+            treadmill_speed_input_buffer,
+            treadmill_speed_input_error
+        )
+
 
     # ========================================================
     # LIVE DISPLAY
@@ -2737,14 +3130,65 @@ while True:
                             BOX_HEIGHT_PERCENT_OF_HEIGHT
                         )
 
-                        trial_state = "CALIBRATING"
-                        calibration_start = None
-                        calibration_samples = []
-                        body_height_samples = []
-                        meters_per_pixel = None
-
                         height_input_buffer = ""
                         height_input_error = ""
+                        trial_state = "TREADMILL_INPUT"
+
+        continue
+
+
+    # On-screen treadmill-speed input at startup
+    elif trial_state == "TREADMILL_INPUT":
+
+        if key == ord("q"):
+            break
+
+        elif key in (8, 127):
+            treadmill_speed_input_buffer = (
+                treadmill_speed_input_buffer[:-1]
+            )
+            treadmill_speed_input_error = ""
+
+        elif (
+            ord("0") <= key <= ord("9") or
+            key == ord(".")
+        ):
+            treadmill_speed_input_buffer += chr(key)
+            treadmill_speed_input_error = ""
+
+        elif key in (10, 13):
+
+            if treadmill_speed_input_buffer == "":
+                treadmill_speed_input_error = (
+                    "Please enter treadmill speed."
+                )
+
+            else:
+                try:
+                    treadmill_speed_mph = float(
+                        treadmill_speed_input_buffer
+                    )
+
+                    if treadmill_speed_mph < 0:
+                        raise ValueError
+
+                    treadmill_speed_mps = (
+                        treadmill_speed_mph * 0.44704
+                    )
+
+                    trial_state = "CALIBRATING"
+                    calibration_start = None
+                    calibration_samples = []
+                    body_height_samples = []
+                    meters_per_pixel = None
+
+                    treadmill_speed_input_buffer = ""
+                    treadmill_speed_input_error = ""
+
+                except ValueError:
+                    treadmill_speed_input_error = (
+                        "Enter a valid speed in mph."
+                    )
 
         continue
 
