@@ -19,12 +19,19 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+import cv2
+
 # ----------------------------- Configuration -----------------------------
 
 LED_GPIO = 17
 DISPLAY_I2C_ADDRESS = 0x27
 DISPLAY_COLUMNS = 16
 DISPLAY_ROWS = 2
+
+# Keep the same OpenCV camera settings used by the working pose tracker.
+CAMERA_INDEX = 0
+CAMERA_WIDTH = 640
+CAMERA_HEIGHT = 480
 
 CALIBRATION_SECONDS = 5.0
 WINDOW_SECONDS = 3.0
@@ -171,35 +178,49 @@ class ParticipantModel:
 
 
 class CameraSource:
-    """Camera wrapper.  Connect this to the existing working recorder code."""
+    """OpenCV camera wrapper matching the original working recorder."""
 
     def __init__(self) -> None:
         self.camera = None
 
     def start(self) -> None:
-        # Import and initialize the same Picamera2/pose-estimation setup used
-        # by the existing recorder here.
-        try:
-            from picamera2 import Picamera2
-            self.camera = Picamera2()
-            config = self.camera.create_preview_configuration(
-                main={"format": "RGB888", "size": (640, 480)}
-            )
-            self.camera.configure(config)
-            self.camera.start()
-        except Exception as exc:
+        # This is the same capture path used by pose_tracker_5/6.py.
+        # Try the default OpenCV backend first, then V4L2 for Raspberry Pi.
+        self.camera = cv2.VideoCapture(CAMERA_INDEX)
+        if not self.camera.isOpened():
+            self.camera.release()
+            self.camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_V4L2)
+
+        if not self.camera.isOpened():
+            self.camera.release()
+            self.camera = None
             raise RuntimeError(
-                "Connect CameraSource.start/read to the existing recorder code"
-            ) from exc
+                f"Could not open camera index {CAMERA_INDEX}. "
+                "Check the camera connection or change CAMERA_INDEX."
+            )
+
+        self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+        self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+
+        # Let the camera settle before the first frame is consumed.
+        for _ in range(3):
+            self.camera.read()
 
     def read(self) -> Any:
         if self.camera is None:
             raise RuntimeError("Camera has not been started")
-        return self.camera.capture_array()
+
+        success, frame = self.camera.read()
+        if not success or frame is None:
+            raise RuntimeError("Could not read a frame from the camera")
+
+        # Preserve the mirrored view used by the original pose tracker.
+        return cv2.flip(frame, 1)
 
     def close(self) -> None:
         if self.camera:
-            self.camera.stop()
+            self.camera.release()
+            self.camera = None
 
 
 # ------------------------------ Main program ------------------------------
