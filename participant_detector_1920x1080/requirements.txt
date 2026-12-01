@@ -1,0 +1,9 @@
+numpy==1.26.4
+pandas==2.2.3
+scipy
+scikit-learn==1.8.0
+joblib
+opencv-python
+mediapipe==0.10.21
+gpiozero
+RPLCD
